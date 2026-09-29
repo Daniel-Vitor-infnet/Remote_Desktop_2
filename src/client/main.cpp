@@ -2,6 +2,7 @@
 #include <fstream>
 #include <filesystem>
 #include <string>
+#include <functional>
 #include <winsock2.h>
 #include <Windows.h>
 #include <nlohmann/json.hpp>
@@ -15,6 +16,32 @@ std::string ip_servidor;
 int porta_servidor;
 ix::WebSocket webSocket;
 
+// --- GERA O ID FIXO BASEADO NO REGISTRO DO WINDOWS ---
+std::string ObterIdFixoDoWindows() {
+    HKEY hKey;
+    char buffer[256];
+    DWORD bufferSize = sizeof(buffer);
+
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE,
+        "SOFTWARE\\Microsoft\\Cryptography",
+        0, KEY_READ | KEY_WOW64_64KEY, &hKey) == ERROR_SUCCESS) {
+
+        if (RegQueryValueExA(hKey, "MachineGuid", NULL, NULL, (LPBYTE)buffer, &bufferSize) == ERROR_SUCCESS) {
+            RegCloseKey(hKey);
+
+            // Transforma o texto do GUID num hash numérico
+            size_t hash = std::hash<std::string>{}(std::string(buffer));
+
+            // Garante exatamente 9 dígitos (entre 100000000 e 999999999)
+            uint32_t id9 = 100000000 + (hash % 900000000);
+            return std::to_string(id9);
+        }
+        RegCloseKey(hKey);
+    }
+    // Fallback de segurança caso o Windows bloqueie a leitura
+    return "123456789";
+}
+
 void ExecutarComandoMouse(const json& cmd) {
     std::string acao = cmd.value("action", "");
 
@@ -26,13 +53,10 @@ void ExecutarComandoMouse(const json& cmd) {
     }
     else if (acao == "mouse_click") {
         INPUT inputs[2] = {};
-
         inputs[0].type = INPUT_MOUSE;
         inputs[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
-
         inputs[1].type = INPUT_MOUSE;
         inputs[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
-
         SendInput(2, inputs, sizeof(INPUT));
         std::cout << "[MOUSE] Clique esquerdo executado!" << std::endl;
     }
@@ -54,8 +78,6 @@ void IniciarConexao() {
 
     std::string url = "ws://" + ip_servidor + ":" + std::to_string(porta_servidor);
     webSocket.setUrl(url);
-
-    // CORREÇÃO: Envia um sinal (Ping) a cada 45 segundos para provar ao servidor que não travou
     webSocket.setPingInterval(45);
 
     std::cout << "\nTentando conectar ao servidor em " << url << "..." << std::endl;
@@ -63,7 +85,13 @@ void IniciarConexao() {
     webSocket.setOnMessageCallback([](const ix::WebSocketMessagePtr& msg) {
         if (msg->type == ix::WebSocketMessageType::Open) {
             std::cout << "[SUCESSO] Conectado ao Servidor! Registrando maquina..." << std::endl;
-            json reg = { {"type", "register_host"} };
+
+            // O próprio PC calcula o seu ID e envia ao servidor para validação
+            std::string meu_id_hardware = ObterIdFixoDoWindows();
+            json reg = {
+                {"type", "register_host"},
+                {"hardware_id", meu_id_hardware}
+            };
             webSocket.send(reg.dump());
         }
         else if (msg->type == ix::WebSocketMessageType::Message) {
@@ -73,15 +101,17 @@ void IniciarConexao() {
 
                 if (tipo == "handshake") {
                     std::cout << "\n==========================================" << std::endl;
-                    std::cout << " MEU ID DO REMOTE NOOB: " << resposta["id"] << std::endl;
+                    std::cout << " MEU ID FIXO: " << resposta["id"] << std::endl;
                     std::cout << "==========================================\n" << std::endl;
+                }
+                else if (tipo == "error") {
+                    std::cerr << "\n[ERRO DO SERVIDOR] " << resposta["reason"] << std::endl;
                 }
                 else if (tipo == "connected_by_viewer") {
                     std::cout << "\n[AVISO] >>> UM CONTROLADOR CONECTOU-SE A ESTA MAQUINA! <<<" << std::endl;
                 }
                 else if (tipo == "data") {
                     json payload = resposta["payload"];
-
                     if (payload.is_object() && payload.contains("action")) {
                         ExecutarComandoMouse(payload);
                     }
