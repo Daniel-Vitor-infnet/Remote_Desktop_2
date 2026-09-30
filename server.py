@@ -2,77 +2,82 @@ import asyncio
 import json
 import websockets
 
-hosts = {}
-pares = {}
+# Armazena as conexões ativas
+hosts = {}     # hardware_id -> websocket
+viewers = {}   # websocket -> hardware_id do host que está assistindo
 
 async def handler(websocket):
-    client_id = None
-    role = None
-
+    print(f"[SERVIDOR] Nova conexao estabelecida: {websocket.remote_address}")
+    
     try:
         async for message in websocket:
-            # 1. ROTEAMENTO DE VÍDEO (Se a mensagem for BINÁRIA, repassa direto)
+            # Se for DADOS BINÁRIOS (Vídeo H.264 vindo do C++)
             if isinstance(message, bytes):
-                if websocket in pares:
-                    await pares[websocket].send(message)
+                # Roteia do Host para o Viewer
+                for viewer_ws, target_host_id in list(viewers.items()):
+                    if hosts.get(target_host_id) == websocket:
+                        try:
+                            await viewer_ws.send(message)
+                        except:
+                            pass
                 continue
 
-            # 2. ROTEAMENTO DE TEXTO (JSON)
-            dados = json.loads(message)
-            tipo = dados.get("type")
-
-            if tipo == "register_host":
-                tentativa_id = str(dados.get("hardware_id", "")).strip()
-                if not (tentativa_id.isdigit() and len(tentativa_id) == 9):
-                    await websocket.send(json.dumps({"type": "error", "reason": "ID invalido."}))
-                    continue
-                if tentativa_id in hosts and hosts[tentativa_id] != websocket:
-                    await websocket.send(json.dumps({"type": "error", "reason": "ID ja em uso!"}))
-                    continue
+            # Se for TEXTO (JSON de controle)
+            try:
+                data = json.loads(message)
+                tipo = data.get("type")
                 
-                client_id = tentativa_id
-                role = "host"
-                hosts[client_id] = websocket
-                print(f"[SERVIDOR] PC Secundario registrado! ID FIXO: {client_id}")
-                await websocket.send(json.dumps({"type": "handshake", "id": client_id}))
-
-            elif tipo == "connect":
-                role = "viewer"
-                target_id = str(dados.get("target_id", "")).strip()
-                if target_id in hosts:
-                    target_ws = hosts[target_id]
-                    pares[websocket] = target_ws
-                    pares[target_ws] = websocket
-                    print(f"[SERVIDOR] Sucesso: Controlador pareado ao ID {target_id}!")
-                    await websocket.send(json.dumps({"type": "connect_success", "target_id": target_id}))
-                    await target_ws.send(json.dumps({"type": "connected_by_viewer"}))
-                else:
-                    await websocket.send(json.dumps({"type": "connect_error", "reason": "ID offline"}))
-
-            elif tipo == "data":
-                if websocket in pares:
-                    await pares[websocket].send(json.dumps({"type": "data", "payload": dados.get("payload")}))
+                if tipo == "register_host":
+                    hw_id = data.get("hardware_id")
+                    hosts[hw_id] = websocket
+                    print(f"[SERVIDOR] Host registrado! ID: {hw_id}")
+                    await websocket.send(json.dumps({"type": "handshake", "id": hw_id}))
+                    
+                elif tipo == "connect":
+                    target_id = data.get("target_id")
+                    if target_id in hosts:
+                        viewers[websocket] = target_id
+                        print(f"[SERVIDOR] Viewer {websocket.remote_address} conectou ao Host {target_id}")
+                        await websocket.send(json.dumps({"type": "connect_success"}))
+                        # Avisa o Host que alguém conectou
+                        await hosts[target_id].send(json.dumps({"type": "connected_by_viewer"}))
+                    else:
+                        await websocket.send(json.dumps({"type": "error", "msg": "Host offline."}))
+                        
+                elif tipo == "data":
+                    # Roteia comandos de Mouse do Viewer para o Host
+                    target_id = viewers.get(websocket)
+                    if target_id and target_id in hosts:
+                        await hosts[target_id].send(json.dumps({
+                            "type": "data",
+                            "payload": data.get("payload")
+                        }))
+            except Exception as e:
+                print(f"[SERVIDOR ERRO JSON] {e} | Msg: {message}")
 
     except websockets.exceptions.ConnectionClosed:
         pass
     finally:
-        if role == "host" and client_id in hosts:
-            del hosts[client_id]
-            print(f"[SERVIDOR] PC Secundario (ID: {client_id}) desconectou.")
-        if websocket in pares:
-            par = pares.pop(websocket, None)
-            if par in pares:
-                del pares[par]
+        print(f"[SERVIDOR] Conexao encerrada: {websocket.remote_address}")
+        # Limpeza
+        if websocket in viewers:
+            target_id = viewers.get(websocket)
+            if target_id in hosts:
                 try:
-                    await par.send(json.dumps({"type": "peer_disconnected"}))
+                    asyncio.create_task(hosts[target_id].send(json.dumps({"type": "peer_disconnected"})))
                 except:
                     pass
+            del viewers[websocket]
+            
+        for hw_id, ws in list(hosts.items()):
+            if ws == websocket:
+                del hosts[hw_id]
 
 async def main():
-    print(">>> Servidor de Sinalizacao e Video <<<")
-    print("Escutando em 0.0.0.0:9314...")
-    async with websockets.serve(handler, "0.0.0.0", 9314):
-        await asyncio.Future()
+    print(">>> REMOTE NOOB - SERVIDOR DE SINALIZACAO (MODO DEBUG) <<<")
+    print("Iniciando na porta 9314...")
+    async with websockets.serve(handler, "0.0.0.0", 9314, max_size=20_000_000):
+        await asyncio.Future()  # Roda para sempre
 
 if __name__ == "__main__":
     asyncio.run(main())

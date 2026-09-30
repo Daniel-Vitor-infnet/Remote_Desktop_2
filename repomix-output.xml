@@ -1,0 +1,2149 @@
+This file is a merged representation of the entire codebase, combined into a single document by Repomix.
+
+<file_summary>
+This section contains a summary of this file.
+
+<purpose>
+This file contains a packed representation of the entire repository's contents.
+It is designed to be easily consumable by AI systems for analysis, code review,
+or other automated processes.
+</purpose>
+
+<file_format>
+The content is organized as follows:
+1. This summary section
+2. Repository information
+3. Directory structure
+4. Repository files (if enabled)
+5. Multiple file entries, each consisting of:
+  - File path as an attribute
+  - Full contents of the file
+</file_format>
+
+<usage_guidelines>
+- This file should be treated as read-only. Any changes should be made to the
+  original repository files, not this packed version.
+- When processing this file, use the file path to distinguish
+  between different files in the repository.
+- Be aware that this file may contain sensitive information. Handle it with
+  the same level of security as you would the original repository.
+</usage_guidelines>
+
+<notes>
+- Some files may have been excluded based on .gitignore rules and Repomix's configuration
+- Binary files are not included in this packed representation. Please refer to the Repository Structure section for a complete list of file paths, including binary files
+- Files matching patterns in .gitignore are excluded
+- Files matching default ignore patterns are excluded
+- Files are sorted by Git change count (files with more changes are at the bottom)
+</notes>
+
+</file_summary>
+
+<directory_structure>
+src/
+  client/
+    main.cpp
+    update_main.cpp
+.gitattributes
+.gitignore
+CMakeLists.txt
+CMakeSettings.json
+config.json
+controller.py
+repomix-output.txt
+server.py
+</directory_structure>
+
+<files>
+This section contains the contents of the repository's files.
+
+<file path="src/client/update_main.cpp">
+#include <iostream>
+#include <filesystem>
+#include <Windows.h>
+
+namespace fs = std::filesystem;
+
+int main() {
+    std::cout << ">>> O ATUALIZADOR (remote_noob_update) <<<" << std::endl;
+    std::cout << "Aguardando 2 segundos para liberar o disco..." << std::endl;
+    Sleep(2000);
+
+    WCHAR buffer[MAX_PATH];
+    GetModuleFileNameW(NULL, buffer, MAX_PATH);
+    fs::path myPath = buffer;
+    fs::path dir = myPath.parent_path();
+
+    fs::path newExe = dir / L"remote_noob_new.exe";
+    fs::path targetExe = dir / L"remote_noob.exe";
+
+    if (MoveFileExW(newExe.wstring().c_str(), targetExe.wstring().c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        std::cout << "[SUCESSO] Atualizacao concluida 100% automatica!" << std::endl;
+        
+        STARTUPINFOW si = { sizeof(si) };
+        PROCESS_INFORMATION pi;
+        
+        std::wstring cmd = targetExe.wstring() + L" --atualizado";
+        CreateProcessW(NULL, &cmd[0], NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    } else {
+        std::cout << "[ERRO] Falha ao substituir. Codigo: " << GetLastError() << std::endl;
+    }
+
+    Sleep(3000);
+    return 0;
+}
+</file>
+
+<file path=".gitattributes">
+# Auto detect text files and perform LF normalization
+* text=auto
+</file>
+
+<file path="CMakeLists.txt">
+cmake_minimum_required(VERSION 3.15)
+project(RemoteNoob CXX C)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# --- COMPILAÇÃO ESTÁTICA STANDALONE (/MT - Sem DLLs externas) ---
+if(MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
+    add_compile_options(/MT)
+endif()
+
+# --- GERENCIAMENTO DE DEPENDÊNCIAS VIA FETCHCONTENT ---
+include(FetchContent)
+
+# 1. Biblioteca JSON (nlohmann/json)
+FetchContent_Declare(
+    nlohmann_json
+    URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz
+)
+FetchContent_MakeAvailable(nlohmann_json)
+
+# 2. Biblioteca WebSocket (IXWebSocket - Sem TLS para compilação rápida)
+set(USE_TLS OFF CACHE BOOL "" FORCE)
+set(USE_ZLIB OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(
+    ixwebsocket
+    GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git
+    GIT_TAG v11.4.4
+)
+FetchContent_MakeAvailable(ixwebsocket)
+
+# --- EXECUTÁVEL PRINCIPAL (remote_noob) ---
+add_executable(remote_noob src/client/main.cpp)
+target_link_libraries(remote_noob PRIVATE 
+    nlohmann_json::nlohmann_json 
+    ixwebsocket 
+    ws2_32 
+    crypt32
+)
+
+# Copia automática do arquivo de configuração para a pasta de saída
+add_custom_command(TARGET remote_noob POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    "${CMAKE_CURRENT_SOURCE_DIR}/config.json"
+    $<TARGET_FILE_DIR:remote_noob>
+)
+
+# --- EXECUTÁVEL DO ATUALIZADOR (remote_noob_update) ---
+add_executable(remote_noob_update src/client/update_main.cpp)
+
+if(MSVC)
+    target_compile_options(remote_noob_update PRIVATE /MT)
+endif()
+</file>
+
+<file path="CMakeSettings.json">
+{
+  "configurations": [
+    {
+      "name": "x64-Debug",
+      "generator": "Ninja",
+      "configurationType": "Debug",
+      "inheritEnvironments": [ "msvc_x64_x64" ],
+      "buildRoot": "${projectDir}\\out\\build\\${name}",
+      "installRoot": "${projectDir}\\out\\install\\${name}",
+      "cmakeCommandArgs": "",
+      "buildCommandArgs": "",
+      "ctestCommandArgs": ""
+    }
+  ]
+}
+</file>
+
+<file path="config.json">
+{
+  "remote_noob_config": {
+    "network": {
+      "signaling_server_ip": "192.168.20.110",
+      "signaling_server_port": 9314
+    }
+  }
+}
+</file>
+
+<file path="repomix-output.txt">
+This file is a merged representation of the entire codebase, combined into a single document by Repomix.
+
+<file_summary>
+This section contains a summary of this file.
+
+<purpose>
+This file contains a packed representation of the entire repository's contents.
+It is designed to be easily consumable by AI systems for analysis, code review,
+or other automated processes.
+</purpose>
+
+<file_format>
+The content is organized as follows:
+1. This summary section
+2. Repository information
+3. Directory structure
+4. Repository files (if enabled)
+5. Multiple file entries, each consisting of:
+  - File path as an attribute
+  - Full contents of the file
+</file_format>
+
+<usage_guidelines>
+- This file should be treated as read-only. Any changes should be made to the
+  original repository files, not this packed version.
+- When processing this file, use the file path to distinguish
+  between different files in the repository.
+- Be aware that this file may contain sensitive information. Handle it with
+  the same level of security as you would the original repository.
+</usage_guidelines>
+
+<notes>
+- Some files may have been excluded based on .gitignore rules and Repomix's configuration
+- Binary files are not included in this packed representation. Please refer to the Repository Structure section for a complete list of file paths, including binary files
+- Files matching patterns in .gitignore are excluded
+- Files matching default ignore patterns are excluded
+- Files are sorted by Git change count (files with more changes are at the bottom)
+</notes>
+
+</file_summary>
+
+<directory_structure>
+src/
+  client/
+    main.cpp
+    update_main.cpp
+.gitignore
+CMakeLists.txt
+CMakeSettings.json
+config.json
+repomix-output.txt
+server.py
+</directory_structure>
+
+<files>
+This section contains the contents of the repository's files.
+
+<file path="src/client/main.cpp">
+#include <iostream>
+#include <fstream>
+#include <filesystem>
+#include <string>
+#include <winsock2.h>
+#include <Windows.h>
+#include <nlohmann/json.hpp>
+#include <ixwebsocket/IXWebSocket.h>
+#include <ixwebsocket/IXNetSystem.h>
+
+namespace fs = std::filesystem;
+using json = nlohmann::json;
+
+std::string ip_servidor;
+int porta_servidor;
+
+void LerConfiguracoes(const fs::path& exeDir) {
+    fs::path configPath = exeDir / L"config.json";
+    std::ifstream arquivo(configPath);
+    
+    if (arquivo.is_open()) {
+        json dados = json::parse(arquivo);
+        ip_servidor = dados["remote_noob_config"]["network"]["signaling_server_ip"];
+        porta_servidor = dados["remote_noob_config"]["network"]["signaling_server_port"];
+    }
+}
+
+void IniciarConexao() {
+    ix::initNetSystem();
+    ix::WebSocket webSocket;
+    
+    std::string url = "ws://" + ip_servidor + ":" + std::to_string(porta_servidor);
+    webSocket.setUrl(url);
+
+    std::cout << "\nTentando conectar ao servidor em " << url << "..." << std::endl;
+
+    webSocket.setOnMessageCallback([](const ix::WebSocketMessagePtr& msg) {
+        if (msg->type == ix::WebSocketMessageType::Open) {
+            std::cout << "[SUCESSO] Conectado ao Servidor do PC Principal!" << std::endl;
+        }
+        else if (msg->type == ix::WebSocketMessageType::Message) {
+            json resposta = json::parse(msg->str);
+            if (resposta["type"] == "handshake") {
+                std::cout << "\n==========================================" << std::endl;
+                std::cout << " MEU ID DO REMOTE NOOB: " << resposta["id"] << std::endl;
+                std::cout << "==========================================\n" << std::endl;
+            }
+        }
+        else if (msg->type == ix::WebSocketMessageType::Error) {
+            std::cerr << "[ERRO DE REDE] " << msg->errorInfo.reason << std::endl;
+        }
+    });
+
+    webSocket.start();
+}
+
+int main(int argc, char* argv[]) {
+    std::cout << ">>> REMOTE NOOB (Programa Principal) <<<" << std::endl;
+
+    WCHAR buffer[MAX_PATH];
+    GetModuleFileNameW(NULL, buffer, MAX_PATH);
+    fs::path myPath = buffer;
+    fs::path dir = myPath.parent_path();
+
+    if (argc > 1 && std::string(argv[1]) == "--atualizado") {
+        std::cout << "Verificacao: O sistema ja esta na versao mais recente!" << std::endl;
+    } else {
+        fs::path newExePath = dir / L"remote_noob_new.exe";
+        fs::path updaterPath = dir / L"remote_noob_update.exe";
+
+        std::cout << "Simulando download da atualizacao..." << std::endl;
+        fs::copy_file(myPath, newExePath, fs::copy_options::overwrite_existing);
+        
+        STARTUPINFOW si = { sizeof(si) };
+        PROCESS_INFORMATION pi;
+        std::wstring cmd = updaterPath.wstring();
+        
+        if (CreateProcessW(cmd.c_str(), NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+            return 0;
+        }
+    }
+
+    LerConfiguracoes(dir);
+    IniciarConexao();
+
+    std::cout << "\n(Aguardando conexao. Pressione Ctrl+C para encerrar o programa)\n" << std::endl;
+    while (true) {
+        Sleep(1000);
+    }
+
+    return 0;
+}
+</file>
+
+<file path="src/client/update_main.cpp">
+#include <iostream>
+#include <filesystem>
+#include <Windows.h>
+
+namespace fs = std::filesystem;
+
+int main() {
+    std::cout << ">>> O ATUALIZADOR (remote_noob_update) <<<" << std::endl;
+    std::cout << "Aguardando 2 segundos para liberar o disco..." << std::endl;
+    Sleep(2000);
+
+    WCHAR buffer[MAX_PATH];
+    GetModuleFileNameW(NULL, buffer, MAX_PATH);
+    fs::path myPath = buffer;
+    fs::path dir = myPath.parent_path();
+
+    fs::path newExe = dir / L"remote_noob_new.exe";
+    fs::path targetExe = dir / L"remote_noob.exe";
+
+    if (MoveFileExW(newExe.wstring().c_str(), targetExe.wstring().c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        std::cout << "[SUCESSO] Atualizacao concluida 100% automatica!" << std::endl;
+        
+        STARTUPINFOW si = { sizeof(si) };
+        PROCESS_INFORMATION pi;
+        
+        std::wstring cmd = targetExe.wstring() + L" --atualizado";
+        CreateProcessW(NULL, &cmd[0], NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    } else {
+        std::cout << "[ERRO] Falha ao substituir. Codigo: " << GetLastError() << std::endl;
+    }
+
+    Sleep(3000);
+    return 0;
+}
+</file>
+
+<file path=".gitignore">
+out
+.vs/
+</file>
+
+<file path="CMakeLists.txt">
+cmake_minimum_required(VERSION 3.15)
+project(RemoteNoob CXX C)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# --- COMPILAÇÃO ESTÁTICA STANDALONE (/MT - Sem DLLs externas) ---
+if(MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
+    add_compile_options(/MT)
+endif()
+
+# --- GERENCIAMENTO DE DEPENDÊNCIAS VIA FETCHCONTENT ---
+include(FetchContent)
+
+# 1. Biblioteca JSON (nlohmann/json)
+FetchContent_Declare(
+    nlohmann_json
+    URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz
+)
+FetchContent_MakeAvailable(nlohmann_json)
+
+# 2. Biblioteca WebSocket (IXWebSocket - Sem TLS para compilação rápida)
+set(USE_TLS OFF CACHE BOOL "" FORCE)
+set(USE_ZLIB OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(
+    ixwebsocket
+    GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git
+    GIT_TAG v11.4.4
+)
+FetchContent_MakeAvailable(ixwebsocket)
+
+# --- EXECUTÁVEL PRINCIPAL (remote_noob) ---
+add_executable(remote_noob src/client/main.cpp)
+target_link_libraries(remote_noob PRIVATE 
+    nlohmann_json::nlohmann_json 
+    ixwebsocket 
+    ws2_32 
+    crypt32
+)
+
+# Copia automática do arquivo de configuração para a pasta de saída
+add_custom_command(TARGET remote_noob POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    "${CMAKE_CURRENT_SOURCE_DIR}/config.json"
+    $<TARGET_FILE_DIR:remote_noob>
+)
+
+# --- EXECUTÁVEL DO ATUALIZADOR (remote_noob_update) ---
+add_executable(remote_noob_update src/client/update_main.cpp)
+
+if(MSVC)
+    target_compile_options(remote_noob_update PRIVATE /MT)
+endif()
+</file>
+
+<file path="CMakeSettings.json">
+{
+  "configurations": [
+    {
+      "name": "x64-Debug",
+      "generator": "Ninja",
+      "configurationType": "Debug",
+      "inheritEnvironments": [ "msvc_x64_x64" ],
+      "buildRoot": "${projectDir}\\out\\build\\${name}",
+      "installRoot": "${projectDir}\\out\\install\\${name}",
+      "cmakeCommandArgs": "",
+      "buildCommandArgs": "",
+      "ctestCommandArgs": ""
+    }
+  ]
+}
+</file>
+
+<file path="config.json">
+{
+  "remote_noob_config": {
+    "network": {
+      "signaling_server_ip": "192.168.20.110",
+      "signaling_server_port": 9314
+    }
+  }
+}
+</file>
+
+<file path="repomix-output.txt">
+This file is a merged representation of the entire codebase, combined into a single document by Repomix.
+
+<file_summary>
+This section contains a summary of this file.
+
+<purpose>
+This file contains a packed representation of the entire repository's contents.
+It is designed to be easily consumable by AI systems for analysis, code review,
+or other automated processes.
+</purpose>
+
+<file_format>
+The content is organized as follows:
+1. This summary section
+2. Repository information
+3. Directory structure
+4. Repository files (if enabled)
+5. Multiple file entries, each consisting of:
+  - File path as an attribute
+  - Full contents of the file
+</file_format>
+
+<usage_guidelines>
+- This file should be treated as read-only. Any changes should be made to the
+  original repository files, not this packed version.
+- When processing this file, use the file path to distinguish
+  between different files in the repository.
+- Be aware that this file may contain sensitive information. Handle it with
+  the same level of security as you would the original repository.
+</usage_guidelines>
+
+<notes>
+- Some files may have been excluded based on .gitignore rules and Repomix's configuration
+- Binary files are not included in this packed representation. Please refer to the Repository Structure section for a complete list of file paths, including binary files
+- Files matching patterns in .gitignore are excluded
+- Files matching default ignore patterns are excluded
+- Files are sorted by Git change count (files with more changes are at the bottom)
+</notes>
+
+</file_summary>
+
+<directory_structure>
+.vs/
+  CopilotSnapshots/
+    EC79E0F766CDBB45A97D9CDA2B657CFF/
+      3B30957DBB52274290FC7A58EC8F210D/
+        1E43FB86C2B31382E413B5D143D11BEF
+        26F10024059F00870DF4AA1266FDDF5D
+        2BFE9F751DD9142BB03234AEEAC0F4B8
+        79A4DC5FBE17F986695F98610D9893D0
+        85DE27CB4BBD3F5347A71C17BFF6A14B
+        BF5E3FFF3768B102CA4A11F81A330102
+        CC920A49B586A524051A218683C9D2A0
+      state.mpack
+  Remote_Desktop_2/
+    CopilotIndices/
+      18.10.1201.59691/
+        SemanticSymbols.db
+  Remote_Desktop_2.slnx/
+    copilot-chat/
+      ce4d599f/
+        sessions/
+          f7e079ec-cd66-45bb-a97d-9cda2b657cff
+    FileContentIndex/
+      060aaf56-1079-437a-9537-7eaadfe12243.vsidx
+      6a603935-e5a8-4915-b0da-47f311833bcd.vsidx
+      76c26f98-cb7a-4e82-9d14-8d3d50b2f39e.vsidx
+      e0199a77-14c2-4828-82f6-4d9487d86808.vsidx
+    v18/
+      ipch/
+        AutoPCH/
+          bc92b59806d20011/
+            IXDNSLOOKUP.ipch
+      .wsuo
+      Browse.VC.db
+      DocumentLayout.backup.json
+      DocumentLayout.json
+  CMake Overview
+  cmake.db
+  ProjectSettings.json
+  slnx.sqlite
+  VSWorkspaceState.json
+src/
+  client/
+    main.cpp
+    update_main.cpp
+.gitignore
+CMakeLists.txt
+CMakeSettings.json
+config.json
+server.py
+</directory_structure>
+
+<files>
+This section contains the contents of the repository's files.
+
+<file path=".vs/CopilotSnapshots/EC79E0F766CDBB45A97D9CDA2B657CFF/3B30957DBB52274290FC7A58EC8F210D/1E43FB86C2B31382E413B5D143D11BEF">
+#include <iostream>
+#include <fstream>
+#include <filesystem>
+#include <string>
+#include <Windows.h>
+#include <nlohmann/json.hpp>
+#include <IXWebSocket.h>
+
+namespace fs = std::filesystem;
+using json = nlohmann::json;
+
+std::string ip_servidor;
+int porta_servidor;
+
+void LerConfiguracoes(const fs::path& exeDir) {
+    fs::path configPath = exeDir / L"config.json";
+    std::ifstream arquivo(configPath);
+    
+    if (arquivo.is_open()) {
+        json dados = json::parse(arquivo);
+        ip_servidor = dados["remote_noob_config"]["network"]["signaling_server_ip"];
+        porta_servidor = dados["remote_noob_config"]["network"]["signaling_server_port"];
+    }
+}
+
+void IniciarConexao() {
+    ix::initNetSystem();
+    ix::WebSocket webSocket;
+    
+    std::string url = "ws://" + ip_servidor + ":" + std::to_string(porta_servidor);
+    webSocket.setUrl(url);
+
+    std::cout << "\nTentando conectar ao servidor em " << url << "..." << std::endl;
+
+    webSocket.setOnMessageCallback([](const ix::WebSocketMessagePtr& msg) {
+        if (msg->type == ix::WebSocketMessageType::Open) {
+            std::cout << "[SUCESSO] Conectado ao Servidor do PC Principal!" << std::endl;
+        }
+        else if (msg->type == ix::WebSocketMessageType::Message) {
+            json resposta = json::parse(msg->str);
+            if (resposta["type"] == "handshake") {
+                std::cout << "\n==========================================" << std::endl;
+                std::cout << " MEU ID DO REMOTE NOOB: " << resposta["id"] << std::endl;
+                std::cout << "==========================================\n" << std::endl;
+            }
+        }
+        else if (msg->type == ix::WebSocketMessageType::Error) {
+            std::cerr << "[ERRO DE REDE] " << msg->errorInfo.reason << std::endl;
+        }
+    });
+
+    webSocket.start();
+}
+
+int main(int argc, char* argv[]) {
+    std::cout << ">>> REMOTE NOOB (Programa Principal) <<<" << std::endl;
+
+    WCHAR buffer[MAX_PATH];
+    GetModuleFileNameW(NULL, buffer, MAX_PATH);
+    fs::path myPath = buffer;
+    fs::path dir = myPath.parent_path();
+
+    if (argc > 1 && std::string(argv[1]) == "--atualizado") {
+        std::cout << "Verificacao: O sistema ja esta na versao mais recente!" << std::endl;
+    } else {
+        fs::path newExePath = dir / L"remote_noob_new.exe";
+        fs::path updaterPath = dir / L"remote_noob_update.exe";
+
+        std::cout << "Simulando download da atualizacao..." << std::endl;
+        fs::copy_file(myPath, newExePath, fs::copy_options::overwrite_existing);
+        
+        STARTUPINFOW si = { sizeof(si) };
+        PROCESS_INFORMATION pi;
+        std::wstring cmd = updaterPath.wstring();
+        
+        if (CreateProcessW(cmd.c_str(), NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+            return 0;
+        }
+    }
+
+    LerConfiguracoes(dir);
+    IniciarConexao();
+
+    std::cout << "\n(Aguardando conexao. Pressione Ctrl+C para encerrar o programa)\n" << std::endl;
+    while (true) {
+        Sleep(1000);
+    }
+
+    return 0;
+}
+</file>
+
+<file path=".vs/CopilotSnapshots/EC79E0F766CDBB45A97D9CDA2B657CFF/3B30957DBB52274290FC7A58EC8F210D/26F10024059F00870DF4AA1266FDDF5D">
+#include <iostream>
+#include <fstream>
+#include <filesystem>
+#include <string>
+#include <Windows.h>
+#include <nlohmann/json.hpp>
+#include <ixwebsocket/IXWebSocket.h>
+
+namespace fs = std::filesystem;
+using json = nlohmann::json;
+
+std::string ip_servidor;
+int porta_servidor;
+
+void LerConfiguracoes(const fs::path& exeDir) {
+    fs::path configPath = exeDir / L"config.json";
+    std::ifstream arquivo(configPath);
+    
+    if (arquivo.is_open()) {
+        json dados = json::parse(arquivo);
+        ip_servidor = dados["remote_noob_config"]["network"]["signaling_server_ip"];
+        porta_servidor = dados["remote_noob_config"]["network"]["signaling_server_port"];
+    }
+}
+
+void IniciarConexao() {
+    ix::initNetSystem();
+    ix::WebSocket webSocket;
+    
+    std::string url = "ws://" + ip_servidor + ":" + std::to_string(porta_servidor);
+    webSocket.setUrl(url);
+
+    std::cout << "\nTentando conectar ao servidor em " << url << "..." << std::endl;
+
+    webSocket.setOnMessageCallback([](const ix::WebSocketMessagePtr& msg) {
+        if (msg->type == ix::WebSocketMessageType::Open) {
+            std::cout << "[SUCESSO] Conectado ao Servidor do PC Principal!" << std::endl;
+        }
+        else if (msg->type == ix::WebSocketMessageType::Message) {
+            json resposta = json::parse(msg->str);
+            if (resposta["type"] == "handshake") {
+                std::cout << "\n==========================================" << std::endl;
+                std::cout << " MEU ID DO REMOTE NOOB: " << resposta["id"] << std::endl;
+                std::cout << "==========================================\n" << std::endl;
+            }
+        }
+        else if (msg->type == ix::WebSocketMessageType::Error) {
+            std::cerr << "[ERRO DE REDE] " << msg->errorInfo.reason << std::endl;
+        }
+    });
+
+    webSocket.start();
+}
+
+int main(int argc, char* argv[]) {
+    std::cout << ">>> REMOTE NOOB (Programa Principal) <<<" << std::endl;
+
+    WCHAR buffer[MAX_PATH];
+    GetModuleFileNameW(NULL, buffer, MAX_PATH);
+    fs::path myPath = buffer;
+    fs::path dir = myPath.parent_path();
+
+    if (argc > 1 && std::string(argv[1]) == "--atualizado") {
+        std::cout << "Verificacao: O sistema ja esta na versao mais recente!" << std::endl;
+    } else {
+        fs::path newExePath = dir / L"remote_noob_new.exe";
+        fs::path updaterPath = dir / L"remote_noob_update.exe";
+
+        std::cout << "Simulando download da atualizacao..." << std::endl;
+        fs::copy_file(myPath, newExePath, fs::copy_options::overwrite_existing);
+        
+        STARTUPINFOW si = { sizeof(si) };
+        PROCESS_INFORMATION pi;
+        std::wstring cmd = updaterPath.wstring();
+        
+        if (CreateProcessW(cmd.c_str(), NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+            return 0;
+        }
+    }
+
+    LerConfiguracoes(dir);
+    IniciarConexao();
+
+    std::cout << "\n(Aguardando conexao. Pressione Ctrl+C para encerrar o programa)\n" << std::endl;
+    while (true) {
+        Sleep(1000);
+    }
+
+    return 0;
+}
+</file>
+
+<file path=".vs/CopilotSnapshots/EC79E0F766CDBB45A97D9CDA2B657CFF/3B30957DBB52274290FC7A58EC8F210D/2BFE9F751DD9142BB03234AEEAC0F4B8">
+#include <iostream>
+#include <fstream>
+#include <filesystem>
+#include <string>
+#include <winsock2.h>
+#include <Windows.h>
+#include <nlohmann/json.hpp>
+#include <ixwebsocket/IXWebSocket.h>
+#include <ixwebsocket/IXNetSystem.h>
+
+namespace fs = std::filesystem;
+using json = nlohmann::json;
+
+std::string ip_servidor;
+int porta_servidor;
+
+void LerConfiguracoes(const fs::path& exeDir) {
+    fs::path configPath = exeDir / L"config.json";
+    std::ifstream arquivo(configPath);
+    
+    if (arquivo.is_open()) {
+        json dados = json::parse(arquivo);
+        ip_servidor = dados["remote_noob_config"]["network"]["signaling_server_ip"];
+        porta_servidor = dados["remote_noob_config"]["network"]["signaling_server_port"];
+    }
+}
+
+void IniciarConexao() {
+    ix::initNetSystem();
+    ix::WebSocket webSocket;
+    
+    std::string url = "ws://" + ip_servidor + ":" + std::to_string(porta_servidor);
+    webSocket.setUrl(url);
+
+    std::cout << "\nTentando conectar ao servidor em " << url << "..." << std::endl;
+
+    webSocket.setOnMessageCallback([](const ix::WebSocketMessagePtr& msg) {
+        if (msg->type == ix::WebSocketMessageType::Open) {
+            std::cout << "[SUCESSO] Conectado ao Servidor do PC Principal!" << std::endl;
+        }
+        else if (msg->type == ix::WebSocketMessageType::Message) {
+            json resposta = json::parse(msg->str);
+            if (resposta["type"] == "handshake") {
+                std::cout << "\n==========================================" << std::endl;
+                std::cout << " MEU ID DO REMOTE NOOB: " << resposta["id"] << std::endl;
+                std::cout << "==========================================\n" << std::endl;
+            }
+        }
+        else if (msg->type == ix::WebSocketMessageType::Error) {
+            std::cerr << "[ERRO DE REDE] " << msg->errorInfo.reason << std::endl;
+        }
+    });
+
+    webSocket.start();
+}
+
+int main(int argc, char* argv[]) {
+    std::cout << ">>> REMOTE NOOB (Programa Principal) <<<" << std::endl;
+
+    WCHAR buffer[MAX_PATH];
+    GetModuleFileNameW(NULL, buffer, MAX_PATH);
+    fs::path myPath = buffer;
+    fs::path dir = myPath.parent_path();
+
+    if (argc > 1 && std::string(argv[1]) == "--atualizado") {
+        std::cout << "Verificacao: O sistema ja esta na versao mais recente!" << std::endl;
+    } else {
+        fs::path newExePath = dir / L"remote_noob_new.exe";
+        fs::path updaterPath = dir / L"remote_noob_update.exe";
+
+        std::cout << "Simulando download da atualizacao..." << std::endl;
+        fs::copy_file(myPath, newExePath, fs::copy_options::overwrite_existing);
+        
+        STARTUPINFOW si = { sizeof(si) };
+        PROCESS_INFORMATION pi;
+        std::wstring cmd = updaterPath.wstring();
+        
+        if (CreateProcessW(cmd.c_str(), NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+            return 0;
+        }
+    }
+
+    LerConfiguracoes(dir);
+    IniciarConexao();
+
+    std::cout << "\n(Aguardando conexao. Pressione Ctrl+C para encerrar o programa)\n" << std::endl;
+    while (true) {
+        Sleep(1000);
+    }
+
+    return 0;
+}
+</file>
+
+<file path=".vs/CopilotSnapshots/EC79E0F766CDBB45A97D9CDA2B657CFF/3B30957DBB52274290FC7A58EC8F210D/79A4DC5FBE17F986695F98610D9893D0">
+#include <iostream>
+#include <fstream>
+#include <filesystem>
+#include <string>
+#include <Windows.h>
+#include <nlohmann/json.hpp>
+#include <IXWebSocket.h>
+
+namespace fs = std::filesystem;
+using json = nlohmann::json;
+
+std::string ip_servidor;
+int porta_servidor;
+
+void LerConfiguracoes(const fs::path& exeDir) {
+    fs::path configPath = exeDir / L"config.json";
+    std::ifstream arquivo(configPath);
+    
+    if (arquivo.is_open()) {
+        json dados = json::parse(arquivo);
+        ip_servidor = dados["remote_noob_config"]["network"]["signaling_server_ip"];
+        porta_servidor = dados["remote_noob_config"]["network"]["signaling_server_port"];
+    }
+}
+
+void IniciarConexao() {
+    ix::initNetSystem();
+    ix::WebSocket webSocket;
+    
+    std::string url = "ws://" + ip_servidor + ":" + std::to_string(porta_servidor);
+    webSocket.setUrl(url);
+
+    std::cout << "\nTentando conectar ao servidor em " << url << "..." << std::endl;
+
+    webSocket.setOnMessageCallback([](const ix::WebSocketMessagePtr& msg) {
+        if (msg->type == ix::WebSocketMessageType::Open) {
+            std::cout << "[SUCESSO] Conectado ao Servidor do PC Principal!" << std::endl;
+        }
+        else if (msg->type == ix::WebSocketMessageType::Message) {
+            json resposta = json::parse(msg->str);
+            if (resposta["type"] == "handshake") {
+                std::cout << "\n==========================================" << std::endl;
+                std::cout << " MEU ID DO REMOTE NOOB: " << resposta["id"] << std::endl;
+                std::cout << "==========================================\n" << std::endl;
+            }
+        }
+        else if (msg->type == ix::WebSocketMessageType::Error) {
+            std::cerr << "[ERRO DE REDE] " << msg->errorInfo.reason << std::endl;
+        }
+    });
+
+    webSocket.start();
+}
+
+int main(int argc, char* argv[]) {
+    std::cout << ">>> REMOTE NOOB (Programa Principal) <<<" << std::endl;
+
+    WCHAR buffer[MAX_PATH];
+    GetModuleFileNameW(NULL, buffer, MAX_PATH);
+    fs::path myPath = buffer;
+    fs::path dir = myPath.parent_path();
+
+    if (argc > 1 && std::string(argv[1]) == "--atualizado") {
+        std::cout << "Verificacao: O sistema ja esta na versao mais recente!" << std::endl;
+    } else {
+        fs::path newExePath = dir / L"remote_noob_new.exe";
+        fs::path updaterPath = dir / L"remote_noob_update.exe";
+
+        std::cout << "Simulando download da atualizacao..." << std::endl;
+        fs::copy_file(myPath, newExePath, fs::copy_options::overwrite_existing);
+        
+        STARTUPINFOW si = { sizeof(si) };
+        PROCESS_INFORMATION pi;
+        std::wstring cmd = updaterPath.wstring();
+        
+        if (CreateProcessW(cmd.c_str(), NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+            return 0;
+        }
+    }
+
+    LerConfiguracoes(dir);
+    IniciarConexao();
+
+    std::cout << "\n(Aguardando conexao. Pressione Ctrl+C para encerrar o programa)\n" << std::endl;
+    while (true) {
+        Sleep(1000);
+    }
+
+    return 0;
+}
+</file>
+
+<file path=".vs/CopilotSnapshots/EC79E0F766CDBB45A97D9CDA2B657CFF/3B30957DBB52274290FC7A58EC8F210D/85DE27CB4BBD3F5347A71C17BFF6A14B">
+#include <iostream>
+#include <fstream>
+#include <filesystem>
+#include <string>
+#include <Windows.h>
+#include <nlohmann/json.hpp>
+#include <ixwebsocket/IXWebSocket.h>
+
+namespace fs = std::filesystem;
+using json = nlohmann::json;
+
+std::string ip_servidor;
+int porta_servidor;
+
+void LerConfiguracoes(const fs::path& exeDir) {
+    fs::path configPath = exeDir / L"config.json";
+    std::ifstream arquivo(configPath);
+    
+    if (arquivo.is_open()) {
+        json dados = json::parse(arquivo);
+        ip_servidor = dados["remote_noob_config"]["network"]["signaling_server_ip"];
+        porta_servidor = dados["remote_noob_config"]["network"]["signaling_server_port"];
+    }
+}
+
+void IniciarConexao() {
+    ix::initNetSystem();
+    ix::WebSocket webSocket;
+    
+    std::string url = "ws://" + ip_servidor + ":" + std::to_string(porta_servidor);
+    webSocket.setUrl(url);
+
+    std::cout << "\nTentando conectar ao servidor em " << url << "..." << std::endl;
+
+    webSocket.setOnMessageCallback([](const ix::WebSocketMessagePtr& msg) {
+        if (msg->type == ix::WebSocketMessageType::Open) {
+            std::cout << "[SUCESSO] Conectado ao Servidor do PC Principal!" << std::endl;
+        }
+        else if (msg->type == ix::WebSocketMessageType::Message) {
+            json resposta = json::parse(msg->str);
+            if (resposta["type"] == "handshake") {
+                std::cout << "\n==========================================" << std::endl;
+                std::cout << " MEU ID DO REMOTE NOOB: " << resposta["id"] << std::endl;
+                std::cout << "==========================================\n" << std::endl;
+            }
+        }
+        else if (msg->type == ix::WebSocketMessageType::Error) {
+            std::cerr << "[ERRO DE REDE] " << msg->errorInfo.reason << std::endl;
+        }
+    });
+
+    webSocket.start();
+}
+
+int main(int argc, char* argv[]) {
+    std::cout << ">>> REMOTE NOOB (Programa Principal) <<<" << std::endl;
+
+    WCHAR buffer[MAX_PATH];
+    GetModuleFileNameW(NULL, buffer, MAX_PATH);
+    fs::path myPath = buffer;
+    fs::path dir = myPath.parent_path();
+
+    if (argc > 1 && std::string(argv[1]) == "--atualizado") {
+        std::cout << "Verificacao: O sistema ja esta na versao mais recente!" << std::endl;
+    } else {
+        fs::path newExePath = dir / L"remote_noob_new.exe";
+        fs::path updaterPath = dir / L"remote_noob_update.exe";
+
+        std::cout << "Simulando download da atualizacao..." << std::endl;
+        fs::copy_file(myPath, newExePath, fs::copy_options::overwrite_existing);
+        
+        STARTUPINFOW si = { sizeof(si) };
+        PROCESS_INFORMATION pi;
+        std::wstring cmd = updaterPath.wstring();
+        
+        if (CreateProcessW(cmd.c_str(), NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+            return 0;
+        }
+    }
+
+    LerConfiguracoes(dir);
+    IniciarConexao();
+
+    std::cout << "\n(Aguardando conexao. Pressione Ctrl+C para encerrar o programa)\n" << std::endl;
+    while (true) {
+        Sleep(1000);
+    }
+
+    return 0;
+}
+</file>
+
+<file path=".vs/CopilotSnapshots/EC79E0F766CDBB45A97D9CDA2B657CFF/3B30957DBB52274290FC7A58EC8F210D/BF5E3FFF3768B102CA4A11F81A330102">
+#include <iostream>
+#include <fstream>
+#include <filesystem>
+#include <string>
+#include <Windows.h>
+#include <nlohmann/json.hpp>
+#include <ixwebsocket/IXWebSocket.h>
+#include <ixwebsocket/IXNetSystem.h>
+
+namespace fs = std::filesystem;
+using json = nlohmann::json;
+
+std::string ip_servidor;
+int porta_servidor;
+
+void LerConfiguracoes(const fs::path& exeDir) {
+    fs::path configPath = exeDir / L"config.json";
+    std::ifstream arquivo(configPath);
+    
+    if (arquivo.is_open()) {
+        json dados = json::parse(arquivo);
+        ip_servidor = dados["remote_noob_config"]["network"]["signaling_server_ip"];
+        porta_servidor = dados["remote_noob_config"]["network"]["signaling_server_port"];
+    }
+}
+
+void IniciarConexao() {
+    ix::initNetSystem();
+    ix::WebSocket webSocket;
+    
+    std::string url = "ws://" + ip_servidor + ":" + std::to_string(porta_servidor);
+    webSocket.setUrl(url);
+
+    std::cout << "\nTentando conectar ao servidor em " << url << "..." << std::endl;
+
+    webSocket.setOnMessageCallback([](const ix::WebSocketMessagePtr& msg) {
+        if (msg->type == ix::WebSocketMessageType::Open) {
+            std::cout << "[SUCESSO] Conectado ao Servidor do PC Principal!" << std::endl;
+        }
+        else if (msg->type == ix::WebSocketMessageType::Message) {
+            json resposta = json::parse(msg->str);
+            if (resposta["type"] == "handshake") {
+                std::cout << "\n==========================================" << std::endl;
+                std::cout << " MEU ID DO REMOTE NOOB: " << resposta["id"] << std::endl;
+                std::cout << "==========================================\n" << std::endl;
+            }
+        }
+        else if (msg->type == ix::WebSocketMessageType::Error) {
+            std::cerr << "[ERRO DE REDE] " << msg->errorInfo.reason << std::endl;
+        }
+    });
+
+    webSocket.start();
+}
+
+int main(int argc, char* argv[]) {
+    std::cout << ">>> REMOTE NOOB (Programa Principal) <<<" << std::endl;
+
+    WCHAR buffer[MAX_PATH];
+    GetModuleFileNameW(NULL, buffer, MAX_PATH);
+    fs::path myPath = buffer;
+    fs::path dir = myPath.parent_path();
+
+    if (argc > 1 && std::string(argv[1]) == "--atualizado") {
+        std::cout << "Verificacao: O sistema ja esta na versao mais recente!" << std::endl;
+    } else {
+        fs::path newExePath = dir / L"remote_noob_new.exe";
+        fs::path updaterPath = dir / L"remote_noob_update.exe";
+
+        std::cout << "Simulando download da atualizacao..." << std::endl;
+        fs::copy_file(myPath, newExePath, fs::copy_options::overwrite_existing);
+        
+        STARTUPINFOW si = { sizeof(si) };
+        PROCESS_INFORMATION pi;
+        std::wstring cmd = updaterPath.wstring();
+        
+        if (CreateProcessW(cmd.c_str(), NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+            return 0;
+        }
+    }
+
+    LerConfiguracoes(dir);
+    IniciarConexao();
+
+    std::cout << "\n(Aguardando conexao. Pressione Ctrl+C para encerrar o programa)\n" << std::endl;
+    while (true) {
+        Sleep(1000);
+    }
+
+    return 0;
+}
+</file>
+
+<file path=".vs/CopilotSnapshots/EC79E0F766CDBB45A97D9CDA2B657CFF/3B30957DBB52274290FC7A58EC8F210D/CC920A49B586A524051A218683C9D2A0">
+#include <iostream>
+#include <fstream>
+#include <filesystem>
+#include <string>
+#include <Windows.h>
+#include <nlohmann/json.hpp>
+#include <ixwebsocket/IXWebSocket.h>
+#include <ixwebsocket/IXNetSystem.h>
+
+namespace fs = std::filesystem;
+using json = nlohmann::json;
+
+std::string ip_servidor;
+int porta_servidor;
+
+void LerConfiguracoes(const fs::path& exeDir) {
+    fs::path configPath = exeDir / L"config.json";
+    std::ifstream arquivo(configPath);
+    
+    if (arquivo.is_open()) {
+        json dados = json::parse(arquivo);
+        ip_servidor = dados["remote_noob_config"]["network"]["signaling_server_ip"];
+        porta_servidor = dados["remote_noob_config"]["network"]["signaling_server_port"];
+    }
+}
+
+void IniciarConexao() {
+    ix::initNetSystem();
+    ix::WebSocket webSocket;
+    
+    std::string url = "ws://" + ip_servidor + ":" + std::to_string(porta_servidor);
+    webSocket.setUrl(url);
+
+    std::cout << "\nTentando conectar ao servidor em " << url << "..." << std::endl;
+
+    webSocket.setOnMessageCallback([](const ix::WebSocketMessagePtr& msg) {
+        if (msg->type == ix::WebSocketMessageType::Open) {
+            std::cout << "[SUCESSO] Conectado ao Servidor do PC Principal!" << std::endl;
+        }
+        else if (msg->type == ix::WebSocketMessageType::Message) {
+            json resposta = json::parse(msg->str);
+            if (resposta["type"] == "handshake") {
+                std::cout << "\n==========================================" << std::endl;
+                std::cout << " MEU ID DO REMOTE NOOB: " << resposta["id"] << std::endl;
+                std::cout << "==========================================\n" << std::endl;
+            }
+        }
+        else if (msg->type == ix::WebSocketMessageType::Error) {
+            std::cerr << "[ERRO DE REDE] " << msg->errorInfo.reason << std::endl;
+        }
+    });
+
+    webSocket.start();
+}
+
+int main(int argc, char* argv[]) {
+    std::cout << ">>> REMOTE NOOB (Programa Principal) <<<" << std::endl;
+
+    WCHAR buffer[MAX_PATH];
+    GetModuleFileNameW(NULL, buffer, MAX_PATH);
+    fs::path myPath = buffer;
+    fs::path dir = myPath.parent_path();
+
+    if (argc > 1 && std::string(argv[1]) == "--atualizado") {
+        std::cout << "Verificacao: O sistema ja esta na versao mais recente!" << std::endl;
+    } else {
+        fs::path newExePath = dir / L"remote_noob_new.exe";
+        fs::path updaterPath = dir / L"remote_noob_update.exe";
+
+        std::cout << "Simulando download da atualizacao..." << std::endl;
+        fs::copy_file(myPath, newExePath, fs::copy_options::overwrite_existing);
+        
+        STARTUPINFOW si = { sizeof(si) };
+        PROCESS_INFORMATION pi;
+        std::wstring cmd = updaterPath.wstring();
+        
+        if (CreateProcessW(cmd.c_str(), NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+            return 0;
+        }
+    }
+
+    LerConfiguracoes(dir);
+    IniciarConexao();
+
+    std::cout << "\n(Aguardando conexao. Pressione Ctrl+C para encerrar o programa)\n" << std::endl;
+    while (true) {
+        Sleep(1000);
+    }
+
+    return 0;
+}
+</file>
+
+<file path=".vs/Remote_Desktop_2.slnx/v18/DocumentLayout.backup.json">
+{
+  "Version": 1,
+  "WorkspaceRootPath": "C:\\Projetos\\Remote_Desktop_2\\",
+  "Documents": [
+    {
+      "AbsoluteMoniker": "D:0:0:{A2FE74E1-B743-11D0-AE1A-00A0C90FFFC3}|\u003CMiscFiles\u003E|C:\\Projetos\\Remote_Desktop_2\\CMakeLists.txt||{8B382828-6202-11D1-8870-0000F87579D2}",
+      "RelativeMoniker": "D:0:0:{A2FE74E1-B743-11D0-AE1A-00A0C90FFFC3}|\u003CMiscFiles\u003E|solutionrelative:CMakeLists.txt||{8B382828-6202-11D1-8870-0000F87579D2}"
+    }
+  ],
+  "DocumentGroupContainers": [
+    {
+      "Orientation": 0,
+      "VerticalTabListWidth": 256,
+      "DocumentGroups": [
+        {
+          "DockedWidth": 200,
+          "SelectedChildIndex": 1,
+          "Children": [
+            {
+              "$type": "Bookmark",
+              "Name": "ST:0:0:{aa2115a1-9712-457b-9047-dbb71ca2cdd2}"
+            },
+            {
+              "$type": "Document",
+              "DocumentIndex": 0,
+              "Title": "CMakeLists.txt",
+              "DocumentMoniker": "C:\\Projetos\\Remote_Desktop_2\\CMakeLists.txt",
+              "RelativeDocumentMoniker": "CMakeLists.txt",
+              "ToolTip": "C:\\Projetos\\Remote_Desktop_2\\CMakeLists.txt",
+              "RelativeToolTip": "CMakeLists.txt",
+              "ViewState": "AgIAAAwAAAAAAAAAAAAAAA0AAAAVAAAAAAAAAA==",
+              "Icon": "ae27a6b0-e345-4288-96df-5eaf394ee369.003109|",
+              "WhenOpened": "2026-09-28T23:29:11.891Z",
+              "EditorCaption": ""
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
+</file>
+
+<file path=".vs/Remote_Desktop_2.slnx/v18/DocumentLayout.json">
+{
+  "Version": 1,
+  "WorkspaceRootPath": "C:\\Projetos\\Remote_Desktop_2\\",
+  "Documents": [
+    {
+      "AbsoluteMoniker": "D:0:0:{A2FE74E1-B743-11D0-AE1A-00A0C90FFFC3}|\u003CMiscFiles\u003E|C:\\Projetos\\Remote_Desktop_2\\CMakeLists.txt||{8B382828-6202-11D1-8870-0000F87579D2}",
+      "RelativeMoniker": "D:0:0:{A2FE74E1-B743-11D0-AE1A-00A0C90FFFC3}|\u003CMiscFiles\u003E|solutionrelative:CMakeLists.txt||{8B382828-6202-11D1-8870-0000F87579D2}"
+    }
+  ],
+  "DocumentGroupContainers": [
+    {
+      "Orientation": 0,
+      "VerticalTabListWidth": 256,
+      "DocumentGroups": [
+        {
+          "DockedWidth": 200,
+          "SelectedChildIndex": 1,
+          "Children": [
+            {
+              "$type": "Bookmark",
+              "Name": "ST:0:0:{aa2115a1-9712-457b-9047-dbb71ca2cdd2}"
+            },
+            {
+              "$type": "Document",
+              "DocumentIndex": 0,
+              "Title": "CMakeLists.txt",
+              "DocumentMoniker": "C:\\Projetos\\Remote_Desktop_2\\CMakeLists.txt",
+              "RelativeDocumentMoniker": "CMakeLists.txt",
+              "ToolTip": "C:\\Projetos\\Remote_Desktop_2\\CMakeLists.txt",
+              "RelativeToolTip": "CMakeLists.txt",
+              "ViewState": "AgIAAAwAAAAAAAAAAAAAAA0AAAAVAAAAAAAAAA==",
+              "Icon": "ae27a6b0-e345-4288-96df-5eaf394ee369.003109|",
+              "WhenOpened": "2026-09-28T23:29:11.891Z",
+              "EditorCaption": ""
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
+</file>
+
+<file path=".vs/CMake Overview">
+
+</file>
+
+<file path=".vs/ProjectSettings.json">
+{
+  "CurrentProjectSetting": "x64-Debug"
+}
+</file>
+
+<file path=".vs/VSWorkspaceState.json">
+{
+  "OutputFoldersPerTargetSystem": {
+    "Local Machine": [
+      "out\\build\\x64-Debug",
+      "out\\install\\x64-Debug"
+    ]
+  },
+  "ExpandedNodes": [
+    ""
+  ],
+  "SelectedNode": "\\out",
+  "PreviewInSolutionExplorer": false
+}
+</file>
+
+<file path="src/client/main.cpp">
+#include <iostream>
+#include <fstream>
+#include <filesystem>
+#include <string>
+#include <winsock2.h>
+#include <Windows.h>
+#include <nlohmann/json.hpp>
+#include <ixwebsocket/IXWebSocket.h>
+#include <ixwebsocket/IXNetSystem.h>
+
+namespace fs = std::filesystem;
+using json = nlohmann::json;
+
+std::string ip_servidor;
+int porta_servidor;
+
+void LerConfiguracoes(const fs::path& exeDir) {
+    fs::path configPath = exeDir / L"config.json";
+    std::ifstream arquivo(configPath);
+    
+    if (arquivo.is_open()) {
+        json dados = json::parse(arquivo);
+        ip_servidor = dados["remote_noob_config"]["network"]["signaling_server_ip"];
+        porta_servidor = dados["remote_noob_config"]["network"]["signaling_server_port"];
+    }
+}
+
+void IniciarConexao() {
+    ix::initNetSystem();
+    ix::WebSocket webSocket;
+    
+    std::string url = "ws://" + ip_servidor + ":" + std::to_string(porta_servidor);
+    webSocket.setUrl(url);
+
+    std::cout << "\nTentando conectar ao servidor em " << url << "..." << std::endl;
+
+    webSocket.setOnMessageCallback([](const ix::WebSocketMessagePtr& msg) {
+        if (msg->type == ix::WebSocketMessageType::Open) {
+            std::cout << "[SUCESSO] Conectado ao Servidor do PC Principal!" << std::endl;
+        }
+        else if (msg->type == ix::WebSocketMessageType::Message) {
+            json resposta = json::parse(msg->str);
+            if (resposta["type"] == "handshake") {
+                std::cout << "\n==========================================" << std::endl;
+                std::cout << " MEU ID DO REMOTE NOOB: " << resposta["id"] << std::endl;
+                std::cout << "==========================================\n" << std::endl;
+            }
+        }
+        else if (msg->type == ix::WebSocketMessageType::Error) {
+            std::cerr << "[ERRO DE REDE] " << msg->errorInfo.reason << std::endl;
+        }
+    });
+
+    webSocket.start();
+}
+
+int main(int argc, char* argv[]) {
+    std::cout << ">>> REMOTE NOOB (Programa Principal) <<<" << std::endl;
+
+    WCHAR buffer[MAX_PATH];
+    GetModuleFileNameW(NULL, buffer, MAX_PATH);
+    fs::path myPath = buffer;
+    fs::path dir = myPath.parent_path();
+
+    if (argc > 1 && std::string(argv[1]) == "--atualizado") {
+        std::cout << "Verificacao: O sistema ja esta na versao mais recente!" << std::endl;
+    } else {
+        fs::path newExePath = dir / L"remote_noob_new.exe";
+        fs::path updaterPath = dir / L"remote_noob_update.exe";
+
+        std::cout << "Simulando download da atualizacao..." << std::endl;
+        fs::copy_file(myPath, newExePath, fs::copy_options::overwrite_existing);
+        
+        STARTUPINFOW si = { sizeof(si) };
+        PROCESS_INFORMATION pi;
+        std::wstring cmd = updaterPath.wstring();
+        
+        if (CreateProcessW(cmd.c_str(), NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+            return 0;
+        }
+    }
+
+    LerConfiguracoes(dir);
+    IniciarConexao();
+
+    std::cout << "\n(Aguardando conexao. Pressione Ctrl+C para encerrar o programa)\n" << std::endl;
+    while (true) {
+        Sleep(1000);
+    }
+
+    return 0;
+}
+</file>
+
+<file path="src/client/update_main.cpp">
+#include <iostream>
+#include <filesystem>
+#include <Windows.h>
+
+namespace fs = std::filesystem;
+
+int main() {
+    std::cout << ">>> O ATUALIZADOR (remote_noob_update) <<<" << std::endl;
+    std::cout << "Aguardando 2 segundos para liberar o disco..." << std::endl;
+    Sleep(2000);
+
+    WCHAR buffer[MAX_PATH];
+    GetModuleFileNameW(NULL, buffer, MAX_PATH);
+    fs::path myPath = buffer;
+    fs::path dir = myPath.parent_path();
+
+    fs::path newExe = dir / L"remote_noob_new.exe";
+    fs::path targetExe = dir / L"remote_noob.exe";
+
+    if (MoveFileExW(newExe.wstring().c_str(), targetExe.wstring().c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        std::cout << "[SUCESSO] Atualizacao concluida 100% automatica!" << std::endl;
+        
+        STARTUPINFOW si = { sizeof(si) };
+        PROCESS_INFORMATION pi;
+        
+        std::wstring cmd = targetExe.wstring() + L" --atualizado";
+        CreateProcessW(NULL, &cmd[0], NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    } else {
+        std::cout << "[ERRO] Falha ao substituir. Codigo: " << GetLastError() << std::endl;
+    }
+
+    Sleep(3000);
+    return 0;
+}
+</file>
+
+<file path=".gitignore">
+out
+</file>
+
+<file path="CMakeLists.txt">
+cmake_minimum_required(VERSION 3.15)
+project(RemoteNoob CXX C)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# --- COMPILAÇÃO ESTÁTICA STANDALONE (/MT - Sem DLLs externas) ---
+if(MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
+    add_compile_options(/MT)
+endif()
+
+# --- GERENCIAMENTO DE DEPENDÊNCIAS VIA FETCHCONTENT ---
+include(FetchContent)
+
+# 1. Biblioteca JSON (nlohmann/json)
+FetchContent_Declare(
+    nlohmann_json
+    URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz
+)
+FetchContent_MakeAvailable(nlohmann_json)
+
+# 2. Biblioteca WebSocket (IXWebSocket - Sem TLS para compilação rápida)
+set(USE_TLS OFF CACHE BOOL "" FORCE)
+set(USE_ZLIB OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(
+    ixwebsocket
+    GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git
+    GIT_TAG v11.4.4
+)
+FetchContent_MakeAvailable(ixwebsocket)
+
+# --- EXECUTÁVEL PRINCIPAL (remote_noob) ---
+add_executable(remote_noob src/client/main.cpp)
+target_link_libraries(remote_noob PRIVATE 
+    nlohmann_json::nlohmann_json 
+    ixwebsocket 
+    ws2_32 
+    crypt32
+)
+
+# Copia automática do arquivo de configuração para a pasta de saída
+add_custom_command(TARGET remote_noob POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    "${CMAKE_CURRENT_SOURCE_DIR}/config.json"
+    $<TARGET_FILE_DIR:remote_noob>
+)
+
+# --- EXECUTÁVEL DO ATUALIZADOR (remote_noob_update) ---
+add_executable(remote_noob_update src/client/update_main.cpp)
+
+if(MSVC)
+    target_compile_options(remote_noob_update PRIVATE /MT)
+endif()
+</file>
+
+<file path="CMakeSettings.json">
+{
+  "configurations": [
+    {
+      "name": "x64-Debug",
+      "generator": "Ninja",
+      "configurationType": "Debug",
+      "inheritEnvironments": [ "msvc_x64_x64" ],
+      "buildRoot": "${projectDir}\\out\\build\\${name}",
+      "installRoot": "${projectDir}\\out\\install\\${name}",
+      "cmakeCommandArgs": "",
+      "buildCommandArgs": "",
+      "ctestCommandArgs": ""
+    }
+  ]
+}
+</file>
+
+<file path="config.json">
+{
+  "remote_noob_config": {
+    "network": {
+      "signaling_server_ip": "192.168.20.110",
+      "signaling_server_port": 9314
+    }
+  }
+}
+</file>
+
+<file path="server.py">
+import asyncio
+import random
+import json
+import websockets
+
+async def handler(websocket):
+    # Gera o ID único de 9 dígitos do Remote Noob
+    client_id = str(random.randint(100000000, 999999999))
+    print(f"[SERVIDOR] PC Secundario conectou! ID atribuido: {client_id}")
+    
+    # Envia o ID para o PC Secundário no exato segundo em que ele conecta
+    mensagem = json.dumps({"type": "handshake", "id": client_id})
+    await websocket.send(mensagem)
+
+    try:
+        # Fica escutando se o cliente manda algo
+        async for message in websocket:
+            print(f"[CLIENTE {client_id}]: {message}")
+    except websockets.exceptions.ConnectionClosed:
+        print(f"[SERVIDOR] Cliente {client_id} desconectou.")
+
+async def main():
+    print(">>> Servidor de Sinalizacao (Python) <<<")
+    print("Rodando no IP 0.0.0.0 (escutando toda a rede local) | Porta: 9314")
+    print("Aguardando conexao do PC Secundario...")
+    
+    # O "0.0.0.0" permite que qualquer PC da sua rede local se conecte a ele
+    async with websockets.serve(handler, "0.0.0.0", 9314):
+        await asyncio.Future()
+
+if __name__ == "__main__":
+    asyncio.run(main())
+</file>
+
+</files>
+</file>
+
+<file path="server.py">
+import asyncio
+import random
+import json
+import websockets
+
+async def handler(websocket):
+    # Gera o ID único de 9 dígitos do Remote Noob
+    client_id = str(random.randint(100000000, 999999999))
+    print(f"[SERVIDOR] PC Secundario conectou! ID atribuido: {client_id}")
+    
+    # Envia o ID para o PC Secundário no exato segundo em que ele conecta
+    mensagem = json.dumps({"type": "handshake", "id": client_id})
+    await websocket.send(mensagem)
+
+    try:
+        # Fica escutando se o cliente manda algo
+        async for message in websocket:
+            print(f"[CLIENTE {client_id}]: {message}")
+    except websockets.exceptions.ConnectionClosed:
+        print(f"[SERVIDOR] Cliente {client_id} desconectou.")
+
+async def main():
+    print(">>> Servidor de Sinalizacao (Python) <<<")
+    print("Rodando no IP 0.0.0.0 (escutando toda a rede local) | Porta: 9314")
+    print("Aguardando conexao do PC Secundario...")
+    
+    # O "0.0.0.0" permite que qualquer PC da sua rede local se conecte a ele
+    async with websockets.serve(handler, "0.0.0.0", 9314):
+        await asyncio.Future()
+
+if __name__ == "__main__":
+    asyncio.run(main())
+</file>
+
+</files>
+</file>
+
+<file path=".gitignore">
+out
+.vs/
+Extras
+</file>
+
+<file path="controller.py">
+import asyncio
+import json
+import websockets
+import cv2
+import numpy as np
+
+# Tarefa 1: Escuta a rede para exibir o Vídeo
+async def receive_loop(ws):
+    # Cria a janela permitindo que ela seja redimensionada livremente
+    cv2.namedWindow("Remote Noob - Visualizador", cv2.WINDOW_NORMAL)
+    
+    while True:
+        try:
+            msg = await ws.recv()
+            
+            if isinstance(msg, bytes):
+                nparr = np.frombuffer(msg, np.uint8)
+                frame = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+                
+                if frame is not None:
+                    cv2.imshow("Remote Noob - Visualizador", frame)
+                    cv2.waitKey(1) 
+            else:
+                print(f"\n[SISTEMA]: {msg}")
+        except websockets.exceptions.ConnectionClosed:
+            print("\n[AVISO] Conexão encerrada.")
+            cv2.destroyAllWindows()
+            break
+
+# Tarefa 2: Lê o que você digita no terminal
+async def input_loop(ws):
+    while True:
+        entrada = await asyncio.to_thread(input, "")
+        entrada = entrada.strip()
+        if not entrada: continue
+        if entrada.lower() == "sair":
+            break
+        
+        partes = entrada.split()
+        cmd = partes[0].lower()
+        if cmd == "mover" and len(partes) >= 3:
+            payload = {"action": "mouse_move", "x": int(partes[1]), "y": int(partes[2])}
+        elif cmd == "clique":
+            payload = {"action": "mouse_click"}
+        else:
+            payload = entrada
+
+        await ws.send(json.dumps({"type": "data", "payload": payload}))
+
+async def main():
+    url = "ws://127.0.0.1:9314"
+    print(">>> REMOTE NOOB - PAINEL DO CONTROLADOR <<<")
+    target_id = input("Digite o ID do PC: ").strip()
+
+    try:
+        async with websockets.connect(url, max_size=10_000_000) as ws:
+            await ws.send(json.dumps({"type": "connect", "target_id": target_id}))
+            resposta_raw = await ws.recv()
+            resposta = json.loads(resposta_raw)
+            
+            if resposta.get("type") == "connect_success":
+                print(f"\n[SUCESSO] Conectado! A janela de video vai abrir...")
+                print("Digite os comandos aqui (ex: 'mover 100 100' ou 'clique').")
+                
+                # Executa as duas tarefas ao mesmo tempo
+                task_video = asyncio.create_task(receive_loop(ws))
+                task_input = asyncio.create_task(input_loop(ws))
+                
+                # Aguarda você digitar 'sair' ou a conexão cair
+                await asyncio.wait([task_video, task_input], return_when=asyncio.FIRST_COMPLETED)
+    except Exception as e:
+        print(f"[ERRO DE CONEXAO] {e}")
+    finally:
+        cv2.destroyAllWindows()
+
+if __name__ == "__main__":
+    asyncio.run(main())
+</file>
+
+<file path="server.py">
+import asyncio
+import json
+import websockets
+
+hosts = {}
+pares = {}
+
+async def handler(websocket):
+    client_id = None
+    role = None
+
+    try:
+        async for message in websocket:
+            # 1. ROTEAMENTO DE VÍDEO (Se a mensagem for BINÁRIA, repassa direto)
+            if isinstance(message, bytes):
+                if websocket in pares:
+                    await pares[websocket].send(message)
+                continue
+
+            # 2. ROTEAMENTO DE TEXTO (JSON)
+            dados = json.loads(message)
+            tipo = dados.get("type")
+
+            if tipo == "register_host":
+                tentativa_id = str(dados.get("hardware_id", "")).strip()
+                if not (tentativa_id.isdigit() and len(tentativa_id) == 9):
+                    await websocket.send(json.dumps({"type": "error", "reason": "ID invalido."}))
+                    continue
+                if tentativa_id in hosts and hosts[tentativa_id] != websocket:
+                    await websocket.send(json.dumps({"type": "error", "reason": "ID ja em uso!"}))
+                    continue
+                
+                client_id = tentativa_id
+                role = "host"
+                hosts[client_id] = websocket
+                print(f"[SERVIDOR] PC Secundario registrado! ID FIXO: {client_id}")
+                await websocket.send(json.dumps({"type": "handshake", "id": client_id}))
+
+            elif tipo == "connect":
+                role = "viewer"
+                target_id = str(dados.get("target_id", "")).strip()
+                if target_id in hosts:
+                    target_ws = hosts[target_id]
+                    pares[websocket] = target_ws
+                    pares[target_ws] = websocket
+                    print(f"[SERVIDOR] Sucesso: Controlador pareado ao ID {target_id}!")
+                    await websocket.send(json.dumps({"type": "connect_success", "target_id": target_id}))
+                    await target_ws.send(json.dumps({"type": "connected_by_viewer"}))
+                else:
+                    await websocket.send(json.dumps({"type": "connect_error", "reason": "ID offline"}))
+
+            elif tipo == "data":
+                if websocket in pares:
+                    await pares[websocket].send(json.dumps({"type": "data", "payload": dados.get("payload")}))
+
+    except websockets.exceptions.ConnectionClosed:
+        pass
+    finally:
+        if role == "host" and client_id in hosts:
+            del hosts[client_id]
+            print(f"[SERVIDOR] PC Secundario (ID: {client_id}) desconectou.")
+        if websocket in pares:
+            par = pares.pop(websocket, None)
+            if par in pares:
+                del pares[par]
+                try:
+                    await par.send(json.dumps({"type": "peer_disconnected"}))
+                except:
+                    pass
+
+async def main():
+    print(">>> Servidor de Sinalizacao e Video <<<")
+    print("Escutando em 0.0.0.0:9314...")
+    async with websockets.serve(handler, "0.0.0.0", 9314):
+        await asyncio.Future()
+
+if __name__ == "__main__":
+    asyncio.run(main())
+</file>
+
+<file path="src/client/main.cpp">
+#include <iostream>
+#include <fstream>
+#include <filesystem>
+#include <string>
+#include <functional>
+#include <thread>
+#include <winsock2.h>
+#include <Windows.h>
+#include <gdiplus.h>
+
+// Bibliotecas do DirectX para Captura de Alta Performance
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "gdiplus.lib")
+
+#include <nlohmann/json.hpp>
+#include <ixwebsocket/IXWebSocket.h>
+#include <ixwebsocket/IXNetSystem.h>
+
+namespace fs = std::filesystem;
+using json = nlohmann::json;
+
+std::string ip_servidor = "";
+int porta_servidor = 0;
+ix::WebSocket webSocket;
+bool controlador_conectado = false;
+
+// --- ID FIXO ---
+std::string ObterIdFixoDoWindows() {
+    HKEY hKey;
+    char buffer[256];
+    DWORD bufferSize = sizeof(buffer);
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Cryptography", 0, KEY_READ | KEY_WOW64_64KEY, &hKey) == ERROR_SUCCESS) {
+        if (RegQueryValueExA(hKey, "MachineGuid", NULL, NULL, (LPBYTE)buffer, &bufferSize) == ERROR_SUCCESS) {
+            RegCloseKey(hKey);
+            size_t hash = std::hash<std::string>{}(std::string(buffer));
+            return std::to_string(100000000 + (hash % 900000000));
+        }
+        RegCloseKey(hKey);
+    }
+    return "123456789";
+}
+
+int GetEncoderClsid(const WCHAR* format, CLSID* pClsid) {
+    UINT num = 0, size = 0;
+    Gdiplus::GetImageEncodersSize(&num, &size);
+    if (size == 0) return -1;
+    Gdiplus::ImageCodecInfo* pImageCodecInfo = (Gdiplus::ImageCodecInfo*)(malloc(size));
+    Gdiplus::GetImageEncoders(num, size, pImageCodecInfo);
+    for (UINT j = 0; j < num; ++j) {
+        if (wcscmp(pImageCodecInfo[j].MimeType, format) == 0) {
+            *pClsid = pImageCodecInfo[j].Clsid;
+            free(pImageCodecInfo);
+            return j;
+        }
+    }
+    free(pImageCodecInfo);
+    return -1;
+}
+
+// --- FUNÇÃO DE SUPORTE: Desenha o Mouse na Imagem ---
+void InjetarMouseNaImagem(Gdiplus::Bitmap& bitmap) {
+    Gdiplus::Graphics graphics(&bitmap);
+    CURSORINFO cursor = { sizeof(cursor) };
+    if (GetCursorInfo(&cursor) && cursor.flags == CURSOR_SHOWING) {
+        ICONINFO info;
+        if (GetIconInfo(cursor.hCursor, &info)) {
+            Gdiplus::Bitmap* cursorBmp = Gdiplus::Bitmap::FromHICON(cursor.hCursor);
+            if (cursorBmp) {
+                int x = static_cast<int>(cursor.ptScreenPos.x) - static_cast<int>(info.xHotspot);
+                int y = static_cast<int>(cursor.ptScreenPos.y) - static_cast<int>(info.yHotspot);
+                Gdiplus::Point pt(x, y);
+                graphics.DrawImage(cursorBmp, pt);
+                delete cursorBmp;
+            }
+            if (info.hbmColor) DeleteObject(info.hbmColor);
+            if (info.hbmMask) DeleteObject(info.hbmMask);
+        }
+    }
+}
+
+// --- FALLBACK: Captura GDI (Usado se o DXGI falhar) ---
+void CapturaGDI_UnicoFrame(CLSID jpegClsid) {
+    HDC hScreen = GetDC(NULL);
+    int width = GetDeviceCaps(hScreen, HORZRES);
+    int height = GetDeviceCaps(hScreen, VERTRES);
+    HDC hDC = CreateCompatibleDC(hScreen);
+    HBITMAP hBitmap = CreateCompatibleBitmap(hScreen, width, height);
+    SelectObject(hDC, hBitmap);
+
+    BitBlt(hDC, 0, 0, width, height, hScreen, 0, 0, SRCCOPY);
+    Gdiplus::Bitmap bitmap(hBitmap, NULL);
+    InjetarMouseNaImagem(bitmap);
+
+    IStream* istream = nullptr;
+    CreateStreamOnHGlobal(NULL, TRUE, &istream);
+    Gdiplus::EncoderParameters params;
+    params.Count = 1;
+    params.Parameter[0].Guid = Gdiplus::EncoderQuality;
+    params.Parameter[0].Type = Gdiplus::EncoderParameterValueTypeLong;
+    params.Parameter[0].NumberOfValues = 1;
+    ULONG quality = 100;
+    params.Parameter[0].Value = &quality;
+
+    bitmap.Save(istream, &jpegClsid, &params);
+    HGLOBAL hGlobal = NULL;
+    GetHGlobalFromStream(istream, &hGlobal);
+    webSocket.sendBinary(std::string((char*)GlobalLock(hGlobal), GlobalSize(hGlobal)));
+    GlobalUnlock(hGlobal);
+    istream->Release();
+    DeleteObject(hBitmap);
+    DeleteDC(hDC);
+    ReleaseDC(NULL, hScreen);
+    Sleep(50);
+}
+
+// --- ALTA PERFORMANCE: DXGI Desktop Duplication API ---
+bool LoopCapturaDXGI(CLSID jpegClsid) {
+    ID3D11Device* device = nullptr;
+    ID3D11DeviceContext* context = nullptr;
+    D3D_FEATURE_LEVEL featureLevel;
+
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, &featureLevel, &context))) return false;
+
+    IDXGIDevice* dxgiDevice = nullptr;
+    device->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgiDevice);
+    IDXGIAdapter* adapter = nullptr;
+    dxgiDevice->GetParent(__uuidof(IDXGIAdapter), (void**)&adapter);
+    IDXGIOutput* output = nullptr;
+    adapter->EnumOutputs(0, &output);
+    IDXGIOutput1* output1 = nullptr;
+    output->QueryInterface(__uuidof(IDXGIOutput1), (void**)&output1);
+
+    IDXGIOutputDuplication* deskDupl = nullptr;
+    if (FAILED(output1->DuplicateOutput(device, &deskDupl))) {
+        output1->Release(); output->Release(); adapter->Release(); dxgiDevice->Release(); device->Release(); context->Release();
+        return false;
+    }
+
+    ID3D11Texture2D* stagingTex = nullptr;
+    std::cout << "[VIDEO] Engine DXGI Acelerado por GPU Iniciado com Sucesso!" << std::endl;
+
+    while (controlador_conectado && webSocket.getReadyState() == ix::ReadyState::Open) {
+        IDXGIResource* desktopResource = nullptr;
+        DXGI_OUTDUPL_FRAME_INFO frameInfo;
+
+        HRESULT hr = deskDupl->AcquireNextFrame(250, &frameInfo, &desktopResource);
+
+        if (hr == DXGI_ERROR_ACCESS_LOST) break;
+        if (hr == DXGI_ERROR_WAIT_TIMEOUT) continue;
+        if (FAILED(hr)) break;
+
+        ID3D11Texture2D* acquiredDesktopImage = nullptr;
+        desktopResource->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&acquiredDesktopImage);
+        desktopResource->Release();
+
+        D3D11_TEXTURE2D_DESC desc;
+        acquiredDesktopImage->GetDesc(&desc);
+
+        if (!stagingTex) {
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            desc.BindFlags = 0;
+            desc.MiscFlags = 0;
+            device->CreateTexture2D(&desc, nullptr, &stagingTex);
+        }
+
+        context->CopyResource(stagingTex, acquiredDesktopImage);
+        D3D11_MAPPED_SUBRESOURCE mapped;
+
+        if (SUCCEEDED(context->Map(stagingTex, 0, D3D11_MAP_READ, 0, &mapped))) {
+            Gdiplus::Bitmap bitmap(desc.Width, desc.Height, mapped.RowPitch, PixelFormat32bppARGB, (BYTE*)mapped.pData);
+            InjetarMouseNaImagem(bitmap);
+
+            IStream* istream = nullptr;
+            CreateStreamOnHGlobal(NULL, TRUE, &istream);
+            Gdiplus::EncoderParameters params;
+            params.Count = 1;
+            params.Parameter[0].Guid = Gdiplus::EncoderQuality;
+            params.Parameter[0].Type = Gdiplus::EncoderParameterValueTypeLong;
+            params.Parameter[0].NumberOfValues = 1;
+            ULONG quality = 70;
+            params.Parameter[0].Value = &quality;
+
+            bitmap.Save(istream, &jpegClsid, &params);
+            HGLOBAL hGlobal = NULL;
+            GetHGlobalFromStream(istream, &hGlobal);
+            webSocket.sendBinary(std::string((char*)GlobalLock(hGlobal), GlobalSize(hGlobal)));
+
+            GlobalUnlock(hGlobal);
+            istream->Release();
+            context->Unmap(stagingTex, 0);
+        }
+        acquiredDesktopImage->Release();
+        deskDupl->ReleaseFrame();
+
+        Sleep(16);
+    }
+
+    if (stagingTex) stagingTex->Release();
+    deskDupl->Release(); output1->Release(); output->Release(); adapter->Release(); dxgiDevice->Release(); device->Release(); context->Release();
+    return false;
+}
+
+// --- GERENCIADOR DE CAPTURA ---
+void CapturarETesteVideoLoop() {
+    CLSID jpegClsid;
+    GetEncoderClsid(L"image/jpeg", &jpegClsid);
+
+    while (true) {
+        if (!controlador_conectado || webSocket.getReadyState() != ix::ReadyState::Open) {
+            Sleep(200);
+            continue;
+        }
+
+        if (!LoopCapturaDXGI(jpegClsid)) {
+            CapturaGDI_UnicoFrame(jpegClsid);
+        }
+    }
+}
+
+void ExecutarComandoMouse(const json& cmd) {
+    std::string acao = cmd.value("action", "");
+    if (acao == "mouse_move") {
+        SetCursorPos(cmd.value("x", 0), cmd.value("y", 0));
+    }
+    else if (acao == "mouse_click") {
+        INPUT inputs[2] = {};
+        inputs[0].type = INPUT_MOUSE;
+        inputs[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+        inputs[1].type = INPUT_MOUSE;
+        inputs[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
+        SendInput(2, inputs, sizeof(INPUT));
+    }
+}
+
+void LerConfiguracoes(const fs::path& exeDir) {
+    fs::path configPath = exeDir / L"config.json";
+    std::ifstream arquivo(configPath);
+    if (arquivo.is_open()) {
+        try {
+            json dados = json::parse(arquivo);
+            ip_servidor = dados["remote_noob_config"]["network"]["signaling_server_ip"];
+            porta_servidor = dados["remote_noob_config"]["network"]["signaling_server_port"];
+            std::cout << "[SISTEMA] Arquivo config.json carregado com sucesso!" << std::endl;
+        }
+        catch (...) {
+            std::cerr << "[ERRO] O config.json esta corrompido!" << std::endl;
+        }
+    }
+    else {
+        std::cerr << "\n[ERRO CRITICO] Arquivo config.json NAO ENCONTRADO na pasta!" << std::endl;
+        std::cerr << "O programa nao sabe em qual IP conectar.\n" << std::endl;
+    }
+}
+
+void IniciarConexao() {
+    ix::initNetSystem();
+    std::string url = "ws://" + ip_servidor + ":" + std::to_string(porta_servidor);
+    webSocket.setUrl(url);
+    webSocket.setPingInterval(45);
+
+    std::cout << "\nTentando conectar ao servidor em " << url << "..." << std::endl;
+
+    webSocket.setOnMessageCallback([](const ix::WebSocketMessagePtr& msg) {
+        if (msg->type == ix::WebSocketMessageType::Open) {
+            json reg = { {"type", "register_host"}, {"hardware_id", ObterIdFixoDoWindows()} };
+            webSocket.send(reg.dump());
+        }
+        else if (msg->type == ix::WebSocketMessageType::Message) {
+            try {
+                json resposta = json::parse(msg->str);
+                std::string tipo = resposta["type"];
+
+                if (tipo == "handshake") {
+                    std::cout << "\n==========================================" << std::endl;
+                    std::cout << " MEU ID FIXO: " << resposta["id"] << std::endl;
+                    std::cout << "==========================================\n" << std::endl;
+                }
+                else if (tipo == "connected_by_viewer") {
+                    std::cout << "\n[AVISO] Controlador Conectado! (Iniciando Video...)" << std::endl;
+                    controlador_conectado = true;
+                }
+                else if (tipo == "data" && resposta["payload"].is_object()) {
+                    ExecutarComandoMouse(resposta["payload"]);
+                }
+                else if (tipo == "peer_disconnected") {
+                    std::cout << "\n[AVISO] Controlador desconectou. (Pausando Video...)" << std::endl;
+                    controlador_conectado = false;
+                }
+            }
+            catch (...) {}
+        }
+        });
+    webSocket.start();
+}
+
+int main(int argc, char* argv[]) {
+    // Restaurando as mensagens amigáveis apagadas pelo Copilot!
+    std::cout << ">>> REMOTE NOOB (Programa Principal) <<<" << std::endl;
+    std::cout << "Inicializando motor grafico (DXGI/GDI+)..." << std::endl;
+
+    ULONG_PTR gdiplusToken;
+    Gdiplus::GdiplusStartupInput gdiplusStartupInput;
+    Gdiplus::GdiplusStartup(&gdiplusToken, &gdiplusStartupInput, NULL);
+
+    WCHAR buffer[MAX_PATH];
+    GetModuleFileNameW(NULL, buffer, MAX_PATH);
+    fs::path dir = fs::path(buffer).parent_path();
+
+    if (argc > 1 && std::string(argv[1]) == "--atualizado") {
+        std::cout << "Verificacao: O sistema ja esta na versao mais recente!" << std::endl;
+    }
+
+    LerConfiguracoes(dir);
+    IniciarConexao();
+
+    std::thread(CapturarETesteVideoLoop).detach();
+
+    std::cout << "\n(Aguardando conexao. Pressione Ctrl+C para encerrar o programa)\n" << std::endl;
+
+    while (true) Sleep(1000);
+
+    Gdiplus::GdiplusShutdown(gdiplusToken);
+    return 0;
+}
+</file>
+
+</files>
