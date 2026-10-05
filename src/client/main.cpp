@@ -1,3 +1,8 @@
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <windows.h>
+#include <mmsystem.h>
+
 #include <iostream>
 #include <fstream>
 #include <filesystem>
@@ -5,11 +10,9 @@
 #include <thread>
 #include <vector>
 #include <chrono>
-#include <winsock2.h>
-#include <Windows.h>
-#include <mmsystem.h>
 
-// Media Foundation
+#include <d3d11.h>
+#include <dxgi1_2.h>
 #include <mfapi.h>
 #include <mftransform.h>
 #include <mferror.h>
@@ -17,6 +20,9 @@
 #include <codecapi.h>
 #include <strmif.h>
 
+#pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "mfplat.lib")
 #pragma comment(lib, "mfuuid.lib")
 #pragma comment(lib, "wmcodecdspuuid.lib")
@@ -36,7 +42,6 @@ int porta_servidor = 0;
 ix::WebSocket webSocket;
 bool cliente_conectado = false;
 
-// O Motor Oficial Universal da Microsoft (Funciona em NVIDIA, AMD, Intel ou CPU)
 static const GUID CLSID_H264Encoder = { 0x6ca50344, 0x051a, 0x4ded, { 0x97, 0x79, 0xa4, 0x33, 0x05, 0x16, 0x5e, 0x35 } };
 
 void EnviarLogRemoto(const std::string& texto) {
@@ -76,29 +81,68 @@ void ProcessoDeVideo() {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     MFStartup(MF_VERSION);
 
-    // MÁGICA: Extrai a resolucao FISICA REA L(1080p), ignorando a mentira de Escala (125%) do Windows.
     int width = (GetSystemMetrics(SM_CXSCREEN) / 2) * 2;
     int height = (GetSystemMetrics(SM_CYSCREEN) / 2) * 2;
 
-    EnviarLogRemoto("Hardware configurado para qualidade maxima. Resolucao Exata: " + std::to_string(width) + "x" + std::to_string(height));
+    EnviarLogRemoto("Hardware configurado para qualidade maxima. Resolucao: " + std::to_string(width) + "x" + std::to_string(height));
 
+    // ==========================================
+    // 1. INICIALIZAÇÃO DO DIRECTX 11 E DXGI
+    // ==========================================
+    ID3D11Device* pDevice = nullptr;
+    ID3D11DeviceContext* pContext = nullptr;
+    D3D_FEATURE_LEVEL featureLevel;
+    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &pDevice, &featureLevel, &pContext);
+    if (FAILED(hr)) { EnviarLogRemoto("ERRO FATAL: Falha ao criar D3D11."); return; }
+
+    IDXGIDevice* pDxgiDevice = nullptr;
+    pDevice->QueryInterface(__uuidof(IDXGIDevice), (void**)&pDxgiDevice);
+    IDXGIAdapter* pDxgiAdapter = nullptr;
+    pDxgiDevice->GetParent(__uuidof(IDXGIAdapter), (void**)&pDxgiAdapter);
+    IDXGIFactory2* pDxgiFactory = nullptr;
+    pDxgiAdapter->GetParent(__uuidof(IDXGIFactory2), (void**)&pDxgiFactory);
+
+    IDXGIOutput* pDxgiOutput = nullptr;
+    pDxgiAdapter->EnumOutputs(0, &pDxgiOutput);
+    IDXGIOutput1* pDxgiOutput1 = nullptr;
+    pDxgiOutput->QueryInterface(__uuidof(IDXGIOutput1), (void**)&pDxgiOutput1);
+
+    IDXGIOutputDuplication* pDeskDupl = nullptr;
+    hr = pDxgiOutput1->DuplicateOutput(pDevice, &pDeskDupl);
+    if (FAILED(hr)) { EnviarLogRemoto("ERRO FATAL: Falha no DXGI Desktop Duplication."); return; }
+
+    D3D11_TEXTURE2D_DESC stagingDesc;
+    ZeroMemory(&stagingDesc, sizeof(stagingDesc));
+    stagingDesc.Width = width;
+    stagingDesc.Height = height;
+    stagingDesc.MipLevels = 1;
+    stagingDesc.ArraySize = 1;
+    stagingDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    stagingDesc.SampleDesc.Count = 1;
+    stagingDesc.Usage = D3D11_USAGE_STAGING;
+    stagingDesc.BindFlags = 0;
+    stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+    ID3D11Texture2D* pStagingTexture = nullptr;
+    pDevice->CreateTexture2D(&stagingDesc, nullptr, &pStagingTexture);
+
+    // ==========================================
+    // 2. INICIALIZAÇÃO DO ENCODER H.264
+    // ==========================================
     IMFTransform* pEncoder = nullptr;
-    HRESULT hr = CoCreateInstance(CLSID_H264Encoder, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&pEncoder));
-    if (FAILED(hr)) { EnviarLogRemoto("ERRO FATAL: Falha ao carregar motor grafico Universal."); return; }
+    hr = CoCreateInstance(CLSID_H264Encoder, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&pEncoder));
+    if (FAILED(hr)) { EnviarLogRemoto("ERRO FATAL: Encoder Universal ausente."); return; }
 
     ICodecAPI* pCodecAPI = NULL;
     if (SUCCEEDED(pEncoder->QueryInterface(IID_PPV_ARGS(&pCodecAPI)))) {
         VARIANT var; VariantInit(&var);
 
-        // Ativação Segura do Low Latency (Acelera a placa se suportado)
         var.vt = VT_BOOL; var.boolVal = VARIANT_TRUE;
         pCodecAPI->SetValue(&CODECAPI_AVEncCommonLowLatency, &var);
 
-        // Zero B-Frames (Remove o atraso na geracao)
         var.vt = VT_UI4; var.ulVal = 0;
         pCodecAPI->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &var);
 
-        // Força Qualidade Alta e Constante (CBR) para não pixelizar!
         var.vt = VT_UI4; var.ulVal = eAVEncCommonRateControlMode_CBR;
         pCodecAPI->SetValue(&CODECAPI_AVEncCommonRateControlMode, &var);
 
@@ -108,24 +152,29 @@ void ProcessoDeVideo() {
     IMFMediaType* pOutType = NULL; MFCreateMediaType(&pOutType);
     pOutType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
     pOutType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
-    pOutType->SetUINT32(MF_MT_AVG_BITRATE, 12000000); // 12 Megabits Reais
+    pOutType->SetUINT32(MF_MT_AVG_BITRATE, 25000000); // 25 MEGABITS REAIS (Qualidade Extrema)
     MFSetAttributeSize(pOutType, MF_MT_FRAME_SIZE, width, height);
-    MFSetAttributeRatio(pOutType, MF_MT_FRAME_RATE, 30, 1);
+    MFSetAttributeRatio(pOutType, MF_MT_FRAME_RATE, 60, 1);
     MFSetAttributeRatio(pOutType, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
     pOutType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-    pEncoder->SetOutputType(0, pOutType, 0);
-    pOutType->Release();
 
+    hr = pEncoder->SetOutputType(0, pOutType, 0);
+    pOutType->Release();
+    if (FAILED(hr)) { EnviarLogRemoto("ERRO FATAL: O Encoder rejeitou a configuracao de Saida."); return; }
+
+    // O Encoder SÓ ACEITA NV12. Essa foi a causa do travamento anterior.
     IMFMediaType* pInType = NULL; MFCreateMediaType(&pInType);
     pInType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
     pInType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
     MFSetAttributeSize(pInType, MF_MT_FRAME_SIZE, width, height);
-    MFSetAttributeRatio(pInType, MF_MT_FRAME_RATE, 30, 1);
+    MFSetAttributeRatio(pInType, MF_MT_FRAME_RATE, 60, 1);
     MFSetAttributeRatio(pInType, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
     pInType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
     pInType->SetUINT32(MF_MT_DEFAULT_STRIDE, width);
-    pEncoder->SetInputType(0, pInType, 0);
+
+    hr = pEncoder->SetInputType(0, pInType, 0);
     pInType->Release();
+    if (FAILED(hr)) { EnviarLogRemoto("ERRO FATAL: O Encoder rejeitou o formato de imagem NV12."); return; }
 
     pEncoder->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
     pEncoder->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
@@ -143,26 +192,18 @@ void ProcessoDeVideo() {
     MFT_OUTPUT_STREAM_INFO outInfo = { 0 };
     pEncoder->GetOutputStreamInfo(0, &outInfo);
 
-    HDC hScreen = GetDC(NULL);
-    BITMAPINFO bmi = { 0 };
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = width;
-    bmi.bmiHeader.biHeight = -height;
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-
     std::vector<BYTE> bgraPixels(width * height * 4);
     LONGLONG hnsSampleTime = 0;
     int frameCounter = 0;
 
-    EnviarLogRemoto("Conexao Estabilizada. Transmissao a 30 FPS Perfeitos Iniciada!");
+    EnviarLogRemoto("Conexao DXGI Estabilizada. Iniciando injecao de video sem gargalos de Sleep!");
 
+    // ==========================================
+    // 3. LOOP PRINCIPAL DE VÍDEO (RÁPIDO E DESBLOQUEADO)
+    // ==========================================
     while (cliente_conectado && webSocket.getReadyState() == ix::ReadyState::Open) {
-        auto frameStart = std::chrono::steady_clock::now();
 
-        // Garante envio de um frame completo a cada 2 segundos para auto-recuperacao se houver queda de rede
-        if (frameCounter % 60 == 0) {
+        if (frameCounter % 120 == 0) {
             ICodecAPI* pForceAPI = NULL;
             if (SUCCEEDED(pEncoder->QueryInterface(IID_PPV_ARGS(&pForceAPI)))) {
                 VARIANT var; VariantInit(&var);
@@ -173,23 +214,41 @@ void ProcessoDeVideo() {
         }
         frameCounter++;
 
-        HDC hDC = CreateCompatibleDC(hScreen);
-        HBITMAP hBitmap = CreateCompatibleBitmap(hScreen, width, height);
-        SelectObject(hDC, hBitmap);
-        BitBlt(hDC, 0, 0, width, height, hScreen, 0, 0, SRCCOPY);
+        IDXGIResource* pDesktopResource = nullptr;
+        DXGI_OUTDUPL_FRAME_INFO FrameInfo;
 
-        CURSORINFO cursor = { sizeof(cursor) };
-        if (GetCursorInfo(&cursor) && cursor.flags == CURSOR_SHOWING) {
-            ICONINFO info;
-            if (GetIconInfo(cursor.hCursor, &info)) {
-                DrawIcon(hDC, cursor.ptScreenPos.x - info.xHotspot, cursor.ptScreenPos.y - info.yHotspot, cursor.hCursor);
-                if (info.hbmColor) DeleteObject(info.hbmColor);
-                if (info.hbmMask) DeleteObject(info.hbmMask);
-            }
+        // Timeout de 16ms atua como V-Sync natural.
+        hr = pDeskDupl->AcquireNextFrame(16, &FrameInfo, &pDesktopResource);
+
+        if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+            // CACHE DE QUADRO: Tela não mexeu. Ignoramos o timeout.
+        }
+        else if (SUCCEEDED(hr)) {
+            ID3D11Texture2D* pAcquiredDesktopImage = nullptr;
+            pDesktopResource->QueryInterface(__uuidof(ID3D11Texture2D), (reinterpret_cast<void**>(&pAcquiredDesktopImage)));
+            pContext->CopyResource(pStagingTexture, pAcquiredDesktopImage);
+
+            pAcquiredDesktopImage->Release();
+            pDesktopResource->Release();
+            pDeskDupl->ReleaseFrame();
+        }
+        else {
+            EnviarLogRemoto("Aviso: Loop DXGI interrompido. Resolucao ou UAC alterado.");
+            break;
         }
 
-        GetDIBits(hDC, hBitmap, 0, height, bgraPixels.data(), &bmi, DIB_RGB_COLORS);
-        DeleteObject(hBitmap); DeleteDC(hDC);
+        D3D11_MAPPED_SUBRESOURCE mappedResource;
+        hr = pContext->Map(pStagingTexture, 0, D3D11_MAP_READ, 0, &mappedResource);
+        if (SUCCEEDED(hr)) {
+            BYTE* pSource = (BYTE*)mappedResource.pData;
+            BYTE* pDest = bgraPixels.data();
+            for (int i = 0; i < height; i++) {
+                memcpy(pDest, pSource, width * 4);
+                pDest += width * 4;
+                pSource += mappedResource.RowPitch;
+            }
+            pContext->Unmap(pStagingTexture, 0);
+        }
 
         IMFSample* pSample = NULL; MFCreateSample(&pSample);
         IMFMediaBuffer* pBuffer = NULL; int nv12Size = width * height * 3 / 2;
@@ -197,14 +256,15 @@ void ProcessoDeVideo() {
 
         BYTE* pData = NULL;
         pBuffer->Lock(&pData, NULL, NULL);
-        ConverterBGRAparaNV12(bgraPixels.data(), pData, width, height);
+        ConverterBGRAparaNV12(bgraPixels.data(), pData, width, height); // CPU Loop rápido garantido
         pBuffer->Unlock();
+
         pBuffer->SetCurrentLength(nv12Size);
         pSample->AddBuffer(pBuffer);
 
         pSample->SetSampleTime(hnsSampleTime);
-        pSample->SetSampleDuration(333333);
-        hnsSampleTime += 333333;
+        pSample->SetSampleDuration(166666);
+        hnsSampleTime += 166666;
 
         pEncoder->ProcessInput(0, pSample, 0);
         pBuffer->Release();
@@ -265,14 +325,19 @@ void ProcessoDeVideo() {
             }
         }
 
-        auto frameEnd = std::chrono::steady_clock::now();
-        long long tempoGasto = std::chrono::duration_cast<std::chrono::milliseconds>(frameEnd - frameStart).count();
-        if (tempoGasto < 33) {
-            Sleep(33 - static_cast<DWORD>(tempoGasto));
-        }
+        // MÁGICA: A linha letal Sleep(16 - tempoGasto) foi extinta. 
+        // O loop roda na velocidade crua do processador sem ser estrangulado, entregando 0 Delay!
     }
 
-    ReleaseDC(NULL, hScreen);
+    if (pStagingTexture) pStagingTexture->Release();
+    if (pDeskDupl) pDeskDupl->Release();
+    if (pDxgiOutput1) pDxgiOutput1->Release();
+    if (pDxgiOutput) pDxgiOutput->Release();
+    if (pDxgiFactory) pDxgiFactory->Release();
+    if (pDxgiAdapter) pDxgiAdapter->Release();
+    if (pContext) pContext->Release();
+    if (pDevice) pDevice->Release();
+
     pEncoder->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
     pEncoder->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
     pEncoder->Release();
@@ -298,11 +363,10 @@ void ExecutarComandoMouse(const json& cmd) {
 }
 
 int main() {
-    // DESLIGA A MENTIRA DA ESCALA DO WINDOWS (Garante a Qualidade Cristalina 1080p Real)
     SetProcessDPIAware();
 
-    std::cout << ">>> REMOTE NOOB HOST (TRUE 1080p / CBR HIGH QUALITY) <<<" << std::endl;
-    timeBeginPeriod(1); // Timer ultra preciso de 1ms
+    std::cout << ">>> REMOTE NOOB HOST (DXGI RAW / 25MBPS / NO SLEEP DELAY) <<<" << std::endl;
+    timeBeginPeriod(1);
 
     WCHAR buffer[MAX_PATH]; GetModuleFileNameW(NULL, buffer, MAX_PATH); fs::path dir = fs::path(buffer).parent_path();
     LerConfiguracoes(dir);

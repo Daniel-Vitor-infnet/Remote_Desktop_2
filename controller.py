@@ -1,106 +1,131 @@
+import sys
 import asyncio
 import json
-import websockets
-import cv2
+import threading
 import av
+import websockets
+from PyQt6.QtWidgets import QApplication, QLabel, QMainWindow, QVBoxLayout, QWidget
+from PyQt6.QtGui import QImage, QPixmap
+from PyQt6.QtCore import pyqtSignal, QObject, Qt
 
-async def receive_loop(ws):
-    cv2.namedWindow("Remote Noob - True 1080p", cv2.WINDOW_NORMAL)
-    codec = av.CodecContext.create('h264', 'r')
-    
-    # Desativa buffers internos do FFmpeg
-    codec.thread_count = 1
-    codec.flags |= getattr(av.codec.context.Flags, 'LOW_DELAY', 8)
+class VideoSignaler(QObject):
+    frame_received = pyqtSignal(QImage)
 
-    print("\n[DEBUG] Motor Visual Ativado. Sincronizacao de Delay Zero operando...")
-
-    while True:
-        try:
-            # 1. Espera que chegue pelo menos um pacote de vídeo
-            msg = await asyncio.wait_for(ws.recv(), timeout=0.033)
-            
-            if isinstance(msg, bytes):
-                pacotes = [msg]
-                
-                # 2. O SUGADOR DE FILA: Lê todos os pacotes que estão "presos" no cabo da rede
-                # Isto destrói o delay de 4 segundos imediatamente.
-                try:
-                    while True:
-                        extra_msg = await asyncio.wait_for(ws.recv(), timeout=0.0001)
-                        if isinstance(extra_msg, bytes):
-                            pacotes.append(extra_msg)
-                except asyncio.TimeoutError:
-                    pass # Fila esvaziada!
-                
-                ultimo_frame = None
-                
-                # 3. Decodifica tudo mas guarda apenas a imagem mais recente
-                for p in pacotes:
-                    try:
-                        for packet in codec.parse(p):
-                            for frame in codec.decode(packet):
-                                ultimo_frame = frame
-                    except Exception:
-                        pass
-                
-                # 4. Desenha apenas o fotograma do tempo real
-                if ultimo_frame is not None:
-                    img = ultimo_frame.to_ndarray(format='bgr24')
-                    cv2.imshow("Remote Noob - True 1080p", img)
-                    
-            else:
-                try:
-                    data = json.loads(msg)
-                    if data.get("type") == "host_log":
-                        print(f"[HOST C++] {data.get('msg')}")
-                except:
-                    pass
-
-        except asyncio.TimeoutError:
-            pass 
-        except Exception:
-            break
-            
-        if cv2.waitKey(1) & 0xFF == 27: # ESC para sair
-            break
-            
-    cv2.destroyAllWindows()
-
-async def input_loop(ws):
-    while True:
-        entrada = await asyncio.to_thread(input, "")
-        if not entrada.strip(): continue
-        if entrada.lower() == "sair": break
+class RemoteNoobClient(QMainWindow):
+    def __init__(self, target_id):
+        super().__init__()
+        self.setWindowTitle("Remote Noob - 25Mbps (True 1080p)")
+        self.resize(1280, 720)
         
-        partes = entrada.split()
-        if partes[0].lower() == "mover" and len(partes) >= 3:
-            payload = {"action": "mouse_move", "x": int(partes[1]), "y": int(partes[2])}
-        elif partes[0].lower() == "clique":
-            payload = {"action": "mouse_click"}
-        else:
-            payload = entrada.strip()
-            
-        await ws.send(json.dumps({"type": "data", "payload": payload}))
+        self.video_label = QLabel("Aguardando Fluxo de Video...")
+        self.video_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.video_label.setStyleSheet("background-color: black; color: white; font-size: 16px;")
+        self.video_label.setScaledContents(False) 
+        
+        central_widget = QWidget()
+        layout = QVBoxLayout(central_widget)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.video_label)
+        self.setCentralWidget(central_widget)
 
-async def main():
-    print(">>> REMOTE NOOB - CONTROLLER (ZERO DELAY) <<<")
-    target_id = input("ID do PC: ").strip()
+        self.target_id = target_id
+        self.signaler = VideoSignaler()
+        self.signaler.frame_received.connect(self.update_image)
+        
+        self.network_thread = threading.Thread(target=self.start_network, daemon=True)
+        self.network_thread.start()
 
-    try:
-        async with websockets.connect("ws://127.0.0.1:9314", max_size=20_000_000) as ws:
-            await ws.send(json.dumps({"type": "connect", "target_id": target_id}))
-            resp = json.loads(await ws.recv())
-            
-            if resp.get("type") == "connect_success":
-                print(f"[SUCESSO] Pareado! Puxando o fluxo do ecrã...")
-                await asyncio.wait([
-                    asyncio.create_task(receive_loop(ws)),
-                    asyncio.create_task(input_loop(ws))
-                ], return_when=asyncio.FIRST_COMPLETED)
-            else:
-                print(f"[ERRO] {resp}")
-    except Exception as e:
-        print(f"[ERRO CRITICO] {e}")
+    def update_image(self, q_img):
+        pixmap = QPixmap.fromImage(q_img)
+        scaled_pixmap = pixmap.scaled(
+            self.video_label.size(), 
+            Qt.AspectRatioMode.KeepAspectRatio, 
+            Qt.TransformationMode.SmoothTransformation
+        )
+        self.video_label.setPixmap(scaled_pixmap)
+
+    def start_network(self):
+        asyncio.run(self.network_loop())
+
+    async def network_loop(self):
+        try:
+            async with websockets.connect("ws://127.0.0.1:9314", max_size=20_000_000) as ws:
+                await ws.send(json.dumps({"type": "connect", "target_id": self.target_id}))
+                resp = json.loads(await ws.recv())
+                
+                if resp.get("type") == "connect_success":
+                    print("[SUCESSO] Emparelhado com o Servidor de Sinalizacao.")
+                    await self.receive_video(ws)
+                else:
+                    print(f"[ERRO] {resp}")
+        except Exception as e:
+            print(f"[ERRO CRITICO DE REDE] {e}")
+
+    async def receive_video(self, ws):
+        codec = av.CodecContext.create('h264', 'r')
+        codec.thread_count = 1
+        codec.flags |= getattr(av.codec.context.Flags, 'LOW_DELAY', 8)
+
+        while True:
+            try:
+                # Ouve o WebSocket sem travar a interface
+                msg = await ws.recv()
+                
+                if isinstance(msg, bytes):
+                    pacotes = [msg]
+                    
+                    # Drena a latência acumulada na rede agressivamente
+                    while True:
+                        try:
+                            extra = await asyncio.wait_for(ws.recv(), timeout=0.001)
+                            if isinstance(extra, bytes):
+                                pacotes.append(extra)
+                            else:
+                                self.processar_texto(extra)
+                        except asyncio.TimeoutError:
+                            break # Fila vazia, pode mandar decodificar
+                    
+                    ultimo_frame = None
+                    for p in pacotes:
+                        try:
+                            for packet in codec.parse(p):
+                                for frame in codec.decode(packet):
+                                    ultimo_frame = frame
+                        except Exception:
+                            pass
+                    
+                    if ultimo_frame is not None:
+                        img_array = ultimo_frame.to_ndarray(format='rgb24')
+                        height, width, ch = img_array.shape
+                        bytes_per_line = ch * width
+                        q_img = QImage(img_array.data, width, height, bytes_per_line, QImage.Format.Format_RGB888)
+                        self.signaler.frame_received.emit(q_img.copy())
+                
+                else:
+                    # Se receber texto no primeiro pacote do loop, processa aqui
+                    self.processar_texto(msg)
+                    
+            except websockets.exceptions.ConnectionClosed:
+                print("[AVISO] Conexao fechada pelo Host.")
+                break
+            except Exception as e:
+                print(f"[FALHA NO LOOP DE REDE] {e}")
+                break
+
+    def processar_texto(self, msg):
+        """ Escuta qualquer erro fatal vindo do C++ para não ficarmos cegos """
+        try:
+            data = json.loads(msg)
+            if data.get("type") == "host_log":
+                print(f"[HOST C++] {data.get('msg')}")
+        except:
+            pass
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    print(">>> REMOTE NOOB - CONTROLLER (DXGI RAW) <<<")
+    target = input("ID do PC: ").strip()
+    
+    app = QApplication(sys.argv)
+    window = RemoteNoobClient(target)
+    window.show()
+    sys.exit(app.exec())
