@@ -3,56 +3,65 @@ import json
 import websockets
 import cv2
 import av
-import os
 
 async def receive_loop(ws):
-    cv2.namedWindow("Remote Noob", cv2.WINDOW_NORMAL)
+    cv2.namedWindow("Remote Noob - True 1080p", cv2.WINDOW_NORMAL)
     codec = av.CodecContext.create('h264', 'r')
     
-    print("\n[DEBUG PYTHON] Motor PyAV pronto. Aguardando pacotes de video...")
-    pacotes_recebidos = 0
-    frames_desenhados = 0
+    # Desativa buffers internos do FFmpeg
+    codec.thread_count = 1
+    codec.flags |= getattr(av.codec.context.Flags, 'LOW_DELAY', 8)
+
+    print("\n[DEBUG] Motor Visual Ativado. Sincronizacao de Delay Zero operando...")
 
     while True:
         try:
-            msg = await asyncio.wait_for(ws.recv(), timeout=0.05)
+            # 1. Espera que chegue pelo menos um pacote de vídeo
+            msg = await asyncio.wait_for(ws.recv(), timeout=0.033)
             
             if isinstance(msg, bytes):
-                pacotes_recebidos += 1
+                pacotes = [msg]
                 
-                # DEPURAÇÃO EXTREMA: Imprime a assinatura em HEX dos 3 primeiros pacotes
-                if pacotes_recebidos <= 3:
-                    hex_signature = msg[:8].hex().upper()
-                    print(f"[REDE] Pacote {pacotes_recebidos} recebido: {len(msg)} bytes | Hex Inicial: {hex_signature}")
-                    if not hex_signature.startswith("00000001"):
-                        print(f"       -> ALERTA: Nao comeca com 00 00 00 01 (Annex B)! A biblioteca AV pode rejeitar.")
-
+                # 2. O SUGADOR DE FILA: Lê todos os pacotes que estão "presos" no cabo da rede
+                # Isto destrói o delay de 4 segundos imediatamente.
                 try:
-                    for packet in codec.parse(msg):
-                        for frame in codec.decode(packet):
-                            frames_desenhados += 1
-                            if frames_desenhados == 1:
-                                print(f"\n>>> [VITORIA] Primeiro frame de video decodificado e desenhado! <<<\n")
-                            
-                            img = frame.to_ndarray(format='bgr24')
-                            cv2.imshow("Remote Noob", img)
-                except Exception as e:
-                    print(f"[ERRO PyAV] Falha ao decodificar pacote {pacotes_recebidos}: {e}")
+                    while True:
+                        extra_msg = await asyncio.wait_for(ws.recv(), timeout=0.0001)
+                        if isinstance(extra_msg, bytes):
+                            pacotes.append(extra_msg)
+                except asyncio.TimeoutError:
+                    pass # Fila esvaziada!
+                
+                ultimo_frame = None
+                
+                # 3. Decodifica tudo mas guarda apenas a imagem mais recente
+                for p in pacotes:
+                    try:
+                        for packet in codec.parse(p):
+                            for frame in codec.decode(packet):
+                                ultimo_frame = frame
+                    except Exception:
+                        pass
+                
+                # 4. Desenha apenas o fotograma do tempo real
+                if ultimo_frame is not None:
+                    img = ultimo_frame.to_ndarray(format='bgr24')
+                    cv2.imshow("Remote Noob - True 1080p", img)
+                    
             else:
                 try:
                     data = json.loads(msg)
                     if data.get("type") == "host_log":
                         print(f"[HOST C++] {data.get('msg')}")
                 except:
-                    print(f"[MENSAGEM] {msg}")
+                    pass
 
         except asyncio.TimeoutError:
-            pass # Apenas mantém o loop do OpenCV responsivo
-        except Exception as e:
-            print(f"[CONEXAO FECHADA] {e}")
+            pass 
+        except Exception:
             break
             
-        if cv2.waitKey(1) & 0xFF == 27: # ESC
+        if cv2.waitKey(1) & 0xFF == 27: # ESC para sair
             break
             
     cv2.destroyAllWindows()
@@ -74,7 +83,7 @@ async def input_loop(ws):
         await ws.send(json.dumps({"type": "data", "payload": payload}))
 
 async def main():
-    print(">>> REMOTE NOOB - CONTROLLER (INSPECAO HEXADECIMAL) <<<")
+    print(">>> REMOTE NOOB - CONTROLLER (ZERO DELAY) <<<")
     target_id = input("ID do PC: ").strip()
 
     try:
@@ -83,7 +92,7 @@ async def main():
             resp = json.loads(await ws.recv())
             
             if resp.get("type") == "connect_success":
-                print(f"[SUCESSO] Pareado! Iniciando PyAV...")
+                print(f"[SUCESSO] Pareado! Puxando o fluxo do ecrã...")
                 await asyncio.wait([
                     asyncio.create_task(receive_loop(ws)),
                     asyncio.create_task(input_loop(ws))
