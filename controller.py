@@ -4,9 +4,19 @@ import json
 import threading
 import av
 import websockets
+import ctypes
 from PyQt6.QtWidgets import QApplication, QLabel, QMainWindow, QVBoxLayout, QWidget
 from PyQt6.QtGui import QImage, QPixmap
 from PyQt6.QtCore import pyqtSignal, QObject, Qt
+
+# =======================================================
+# MÁGICA 1: DPI AWARENESS
+# Previne que o Windows embaçe e diminua a resolução
+# =======================================================
+try:
+    ctypes.windll.shcore.SetProcessDpiAwareness(2)
+except Exception:
+    pass
 
 class VideoSignaler(QObject):
     frame_received = pyqtSignal(QImage)
@@ -14,10 +24,10 @@ class VideoSignaler(QObject):
 class RemoteNoobClient(QMainWindow):
     def __init__(self, target_id):
         super().__init__()
-        self.setWindowTitle("Remote Noob - 25Mbps (True 1080p)")
+        self.setWindowTitle("Remote Noob - True 1080p 60FPS")
         self.resize(1280, 720)
         
-        self.video_label = QLabel("Aguardando Fluxo de Video...")
+        self.video_label = QLabel("Conectando ao Host...")
         self.video_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.video_label.setStyleSheet("background-color: black; color: white; font-size: 16px;")
         self.video_label.setScaledContents(False) 
@@ -54,27 +64,32 @@ class RemoteNoobClient(QMainWindow):
                 resp = json.loads(await ws.recv())
                 
                 if resp.get("type") == "connect_success":
-                    print("[SUCESSO] Emparelhado com o Servidor de Sinalizacao.")
+                    print("[SUCESSO] Pareado! Extraindo video...")
                     await self.receive_video(ws)
                 else:
                     print(f"[ERRO] {resp}")
         except Exception as e:
-            print(f"[ERRO CRITICO DE REDE] {e}")
+            print(f"[ERRO DE REDE] {e}")
 
     async def receive_video(self, ws):
+        # MÁGICA 2: PyAV Low Latency Decoder Config
         codec = av.CodecContext.create('h264', 'r')
         codec.thread_count = 1
         codec.flags |= getattr(av.codec.context.Flags, 'LOW_DELAY', 8)
+        if hasattr(av.codec.context.Flags2, 'FAST'):
+            codec.flags2 |= getattr(av.codec.context.Flags2, 'FAST', 1)
 
         while True:
             try:
-                # Ouve o WebSocket sem travar a interface
                 msg = await ws.recv()
                 
                 if isinstance(msg, bytes):
                     pacotes = [msg]
                     
-                    # Drena a latência acumulada na rede agressivamente
+                    # =======================================================
+                    # MÁGICA 3: DRENO DE FILA DO WEBSOCKET
+                    # O timeout baixo purga o buffer do SO, garantindo 0 delay
+                    # =======================================================
                     while True:
                         try:
                             extra = await asyncio.wait_for(ws.recv(), timeout=0.001)
@@ -83,7 +98,7 @@ class RemoteNoobClient(QMainWindow):
                             else:
                                 self.processar_texto(extra)
                         except asyncio.TimeoutError:
-                            break # Fila vazia, pode mandar decodificar
+                            break 
                     
                     ultimo_frame = None
                     for p in pacotes:
@@ -102,18 +117,16 @@ class RemoteNoobClient(QMainWindow):
                         self.signaler.frame_received.emit(q_img.copy())
                 
                 else:
-                    # Se receber texto no primeiro pacote do loop, processa aqui
                     self.processar_texto(msg)
                     
             except websockets.exceptions.ConnectionClosed:
-                print("[AVISO] Conexao fechada pelo Host.")
+                print("[AVISO] Conexão encerrada pelo Host.")
                 break
             except Exception as e:
-                print(f"[FALHA NO LOOP DE REDE] {e}")
+                print(f"[FALHA CRITICA NO DECODER] {e}")
                 break
 
     def processar_texto(self, msg):
-        """ Escuta qualquer erro fatal vindo do C++ para não ficarmos cegos """
         try:
             data = json.loads(msg)
             if data.get("type") == "host_log":
@@ -122,7 +135,7 @@ class RemoteNoobClient(QMainWindow):
             pass
 
 if __name__ == "__main__":
-    print(">>> REMOTE NOOB - CONTROLLER (DXGI RAW) <<<")
+    print(">>> REMOTE NOOB - CONTROLLER (0 DELAY) <<<")
     target = input("ID do PC: ").strip()
     
     app = QApplication(sys.argv)

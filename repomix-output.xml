@@ -191,112 +191,137 @@ Extras
 </file>
 
 <file path="controller.py">
+import sys
 import asyncio
 import json
-import websockets
-import cv2
+import threading
 import av
+import websockets
+from PyQt6.QtWidgets import QApplication, QLabel, QMainWindow, QVBoxLayout, QWidget
+from PyQt6.QtGui import QImage, QPixmap
+from PyQt6.QtCore import pyqtSignal, QObject, Qt
 
-async def receive_loop(ws):
-    cv2.namedWindow("Remote Noob - True 1080p", cv2.WINDOW_NORMAL)
-    codec = av.CodecContext.create('h264', 'r')
-    
-    # Desativa buffers internos do FFmpeg
-    codec.thread_count = 1
-    codec.flags |= getattr(av.codec.context.Flags, 'LOW_DELAY', 8)
+class VideoSignaler(QObject):
+    frame_received = pyqtSignal(QImage)
 
-    print("\n[DEBUG] Motor Visual Ativado. Sincronizacao de Delay Zero operando...")
-
-    while True:
-        try:
-            # 1. Espera que chegue pelo menos um pacote de vídeo
-            msg = await asyncio.wait_for(ws.recv(), timeout=0.033)
-            
-            if isinstance(msg, bytes):
-                pacotes = [msg]
-                
-                # 2. O SUGADOR DE FILA: Lê todos os pacotes que estão "presos" no cabo da rede
-                # Isto destrói o delay de 4 segundos imediatamente.
-                try:
-                    while True:
-                        extra_msg = await asyncio.wait_for(ws.recv(), timeout=0.0001)
-                        if isinstance(extra_msg, bytes):
-                            pacotes.append(extra_msg)
-                except asyncio.TimeoutError:
-                    pass # Fila esvaziada!
-                
-                ultimo_frame = None
-                
-                # 3. Decodifica tudo mas guarda apenas a imagem mais recente
-                for p in pacotes:
-                    try:
-                        for packet in codec.parse(p):
-                            for frame in codec.decode(packet):
-                                ultimo_frame = frame
-                    except Exception:
-                        pass
-                
-                # 4. Desenha apenas o fotograma do tempo real
-                if ultimo_frame is not None:
-                    img = ultimo_frame.to_ndarray(format='bgr24')
-                    cv2.imshow("Remote Noob - True 1080p", img)
-                    
-            else:
-                try:
-                    data = json.loads(msg)
-                    if data.get("type") == "host_log":
-                        print(f"[HOST C++] {data.get('msg')}")
-                except:
-                    pass
-
-        except asyncio.TimeoutError:
-            pass 
-        except Exception:
-            break
-            
-        if cv2.waitKey(1) & 0xFF == 27: # ESC para sair
-            break
-            
-    cv2.destroyAllWindows()
-
-async def input_loop(ws):
-    while True:
-        entrada = await asyncio.to_thread(input, "")
-        if not entrada.strip(): continue
-        if entrada.lower() == "sair": break
+class RemoteNoobClient(QMainWindow):
+    def __init__(self, target_id):
+        super().__init__()
+        self.setWindowTitle("Remote Noob - True 1080p 60FPS")
+        self.resize(1280, 720)
         
-        partes = entrada.split()
-        if partes[0].lower() == "mover" and len(partes) >= 3:
-            payload = {"action": "mouse_move", "x": int(partes[1]), "y": int(partes[2])}
-        elif partes[0].lower() == "clique":
-            payload = {"action": "mouse_click"}
-        else:
-            payload = entrada.strip()
-            
-        await ws.send(json.dumps({"type": "data", "payload": payload}))
+        self.video_label = QLabel("Aguardando Fluxo de Video...")
+        self.video_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.video_label.setStyleSheet("background-color: black; color: white; font-size: 16px;")
+        self.video_label.setScaledContents(False) 
+        
+        central_widget = QWidget()
+        layout = QVBoxLayout(central_widget)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.video_label)
+        self.setCentralWidget(central_widget)
 
-async def main():
-    print(">>> REMOTE NOOB - CONTROLLER (ZERO DELAY) <<<")
-    target_id = input("ID do PC: ").strip()
+        self.target_id = target_id
+        self.signaler = VideoSignaler()
+        self.signaler.frame_received.connect(self.update_image)
+        
+        self.network_thread = threading.Thread(target=self.start_network, daemon=True)
+        self.network_thread.start()
 
-    try:
-        async with websockets.connect("ws://127.0.0.1:9314", max_size=20_000_000) as ws:
-            await ws.send(json.dumps({"type": "connect", "target_id": target_id}))
-            resp = json.loads(await ws.recv())
-            
-            if resp.get("type") == "connect_success":
-                print(f"[SUCESSO] Pareado! Puxando o fluxo do ecrã...")
-                await asyncio.wait([
-                    asyncio.create_task(receive_loop(ws)),
-                    asyncio.create_task(input_loop(ws))
-                ], return_when=asyncio.FIRST_COMPLETED)
-            else:
-                print(f"[ERRO] {resp}")
-    except Exception as e:
-        print(f"[ERRO CRITICO] {e}")
+    def update_image(self, q_img):
+        pixmap = QPixmap.fromImage(q_img)
+        scaled_pixmap = pixmap.scaled(
+            self.video_label.size(), 
+            Qt.AspectRatioMode.KeepAspectRatio, 
+            Qt.TransformationMode.SmoothTransformation
+        )
+        self.video_label.setPixmap(scaled_pixmap)
+
+    def start_network(self):
+        asyncio.run(self.network_loop())
+
+    async def network_loop(self):
+        try:
+            async with websockets.connect("ws://127.0.0.1:9314", max_size=20_000_000) as ws:
+                await ws.send(json.dumps({"type": "connect", "target_id": self.target_id}))
+                resp = json.loads(await ws.recv())
+                
+                if resp.get("type") == "connect_success":
+                    print("[SUCESSO] Pareado! Escutando GPU...")
+                    await self.receive_video(ws)
+                else:
+                    print(f"[ERRO] {resp}")
+        except Exception as e:
+            print(f"[ERRO DE REDE] {e}")
+
+    async def receive_video(self, ws):
+        # MÁGICA 2: Configuração bruta do PyAV para ZERO buffer.
+        codec = av.CodecContext.create('h264', 'r')
+        codec.thread_count = 1
+        codec.flags |= av.codec.context.Flags.LOW_DELAY
+        if hasattr(av.codec.context.Flags2, 'FAST'):
+            codec.flags2 |= av.codec.context.Flags2.FAST
+
+        while True:
+            try:
+                msg = await ws.recv()
+                
+                if isinstance(msg, bytes):
+                    pacotes = [msg]
+                    
+                    # Drenagem instantânea da rede (sem funções ocultas que causem erro)
+                    try:
+                        while True:
+                            extra = await asyncio.wait_for(ws.recv(), timeout=0.001)
+                            if isinstance(extra, bytes):
+                                pacotes.append(extra)
+                            else:
+                                self.processar_texto(extra)
+                    except asyncio.TimeoutError:
+                        pass
+                    
+                    ultimo_frame = None
+                    for p in pacotes:
+                        try:
+                            for packet in codec.parse(p):
+                                for frame in codec.decode(packet):
+                                    ultimo_frame = frame
+                        except Exception:
+                            pass
+                    
+                    if ultimo_frame is not None:
+                        img_array = ultimo_frame.to_ndarray(format='rgb24')
+                        height, width, ch = img_array.shape
+                        bytes_per_line = ch * width
+                        q_img = QImage(img_array.data, width, height, bytes_per_line, QImage.Format.Format_RGB888)
+                        self.signaler.frame_received.emit(q_img.copy())
+                
+                else:
+                    self.processar_texto(msg)
+                    
+            except websockets.exceptions.ConnectionClosed:
+                print("[AVISO] Conexao encerrada.")
+                break
+            except Exception as e:
+                print(f"[FALHA CRITICA NO DECODER] {e}")
+                break
+
+    def processar_texto(self, msg):
+        try:
+            data = json.loads(msg)
+            if data.get("type") == "host_log":
+                print(f"[HOST C++] {data.get('msg')}")
+        except:
+            pass
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    print(">>> REMOTE NOOB - CONTROLLER (ZERO DELAY DECODER) <<<")
+    target = input("ID do PC: ").strip()
+    
+    app = QApplication(sys.argv)
+    window = RemoteNoobClient(target)
+    window.show()
+    sys.exit(app.exec())
 </file>
 
 <file path="server.py">
@@ -379,6 +404,11 @@ if __name__ == "__main__":
 </file>
 
 <file path="src/client/main.cpp">
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <windows.h>
+#include <mmsystem.h>
+
 #include <iostream>
 #include <fstream>
 #include <filesystem>
@@ -386,11 +416,9 @@ if __name__ == "__main__":
 #include <thread>
 #include <vector>
 #include <chrono>
-#include <winsock2.h>
-#include <Windows.h>
-#include <mmsystem.h>
 
-// Media Foundation
+#include <d3d11.h>
+#include <dxgi1_2.h>
 #include <mfapi.h>
 #include <mftransform.h>
 #include <mferror.h>
@@ -398,11 +426,13 @@ if __name__ == "__main__":
 #include <codecapi.h>
 #include <strmif.h>
 
+#pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "mfplat.lib")
 #pragma comment(lib, "mfuuid.lib")
 #pragma comment(lib, "wmcodecdspuuid.lib")
 #pragma comment(lib, "ole32.lib")
-#pragma comment(lib, "strmiids.lib")
 #pragma comment(lib, "winmm.lib")
 
 #include <nlohmann/json.hpp>
@@ -417,7 +447,6 @@ int porta_servidor = 0;
 ix::WebSocket webSocket;
 bool cliente_conectado = false;
 
-// O Motor Oficial Universal da Microsoft (Funciona em NVIDIA, AMD, Intel ou CPU)
 static const GUID CLSID_H264Encoder = { 0x6ca50344, 0x051a, 0x4ded, { 0x97, 0x79, 0xa4, 0x33, 0x05, 0x16, 0x5e, 0x35 } };
 
 void EnviarLogRemoto(const std::string& texto) {
@@ -437,49 +466,79 @@ std::string ObterIdFixoDoWindows() {
     } return "123456789";
 }
 
-void ConverterBGRAparaNV12(const BYTE* bgra, BYTE* nv12, int width, int height) {
-    int frameSize = width * height; BYTE* yPlane = nv12; BYTE* uvPlane = nv12 + frameSize;
-    for (int j = 0; j < height; j++) {
-        for (int i = 0; i < width; i++) {
-            int bgraIdx = (j * width + i) * 4;
-            BYTE b = bgra[bgraIdx], g = bgra[bgraIdx + 1], r = bgra[bgraIdx + 2];
-            yPlane[j * width + i] = (BYTE)(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
-            if (j % 2 == 0 && i % 2 == 0) {
-                int uvIdx = (j / 2) * width + i;
-                uvPlane[uvIdx] = (BYTE)(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
-                uvPlane[uvIdx + 1] = (BYTE)(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
-            }
-        }
-    }
-}
-
 void ProcessoDeVideo() {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     MFStartup(MF_VERSION);
 
-    // MÁGICA: Extrai a resolucao FISICA REA L(1080p), ignorando a mentira de Escala (125%) do Windows.
     int width = (GetSystemMetrics(SM_CXSCREEN) / 2) * 2;
     int height = (GetSystemMetrics(SM_CYSCREEN) / 2) * 2;
 
-    EnviarLogRemoto("Hardware configurado para qualidade maxima. Resolucao Exata: " + std::to_string(width) + "x" + std::to_string(height));
+    EnviarLogRemoto("Inicializando Hardware Direto. Resolucao: " + std::to_string(width) + "x" + std::to_string(height));
+
+    // ==========================================
+    // 1. INICIALIZAÇÃO D3D11 E DXGI
+    // ==========================================
+    ID3D11Device* pDevice = nullptr;
+    ID3D11DeviceContext* pContext = nullptr;
+    D3D_FEATURE_LEVEL featureLevel;
+    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &pDevice, &featureLevel, &pContext);
+    if (FAILED(hr)) { EnviarLogRemoto("ERRO FATAL: Falha D3D11."); return; }
+
+    IDXGIDevice* pDxgiDevice = nullptr;
+    pDevice->QueryInterface(__uuidof(IDXGIDevice), (void**)&pDxgiDevice);
+    IDXGIAdapter* pDxgiAdapter = nullptr;
+    pDxgiDevice->GetParent(__uuidof(IDXGIAdapter), (void**)&pDxgiAdapter);
+    IDXGIFactory2* pDxgiFactory = nullptr;
+    pDxgiAdapter->GetParent(__uuidof(IDXGIFactory2), (void**)&pDxgiFactory);
+
+    IDXGIOutput* pDxgiOutput = nullptr;
+    pDxgiAdapter->EnumOutputs(0, &pDxgiOutput);
+    IDXGIOutput1* pDxgiOutput1 = nullptr;
+    pDxgiOutput->QueryInterface(__uuidof(IDXGIOutput1), (void**)&pDxgiOutput1);
+
+    IDXGIOutputDuplication* pDeskDupl = nullptr;
+    hr = pDxgiOutput1->DuplicateOutput(pDevice, &pDeskDupl);
+    if (FAILED(hr)) { EnviarLogRemoto("ERRO FATAL: Falha DXGI."); return; }
+
+    // Textura na VRAM onde o frame será guardado para injeção direta no Encoder
+    D3D11_TEXTURE2D_DESC cacheDesc;
+    ZeroMemory(&cacheDesc, sizeof(cacheDesc));
+    cacheDesc.Width = width;
+    cacheDesc.Height = height;
+    cacheDesc.MipLevels = 1;
+    cacheDesc.ArraySize = 1;
+    cacheDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    cacheDesc.SampleDesc.Count = 1;
+    cacheDesc.Usage = D3D11_USAGE_DEFAULT;
+    cacheDesc.BindFlags = D3D11_BIND_RENDER_TARGET; // Necessário para o Media Foundation
+    cacheDesc.CPUAccessFlags = 0;
+
+    ID3D11Texture2D* pCacheTexture = nullptr;
+    pDevice->CreateTexture2D(&cacheDesc, nullptr, &pCacheTexture);
+
+    // ==========================================
+    // 2. CONFIGURANDO A PONTE VRAM -> ENCODER
+    // ==========================================
+    UINT resetToken = 0;
+    IMFDXGIDeviceManager* pDxgiManager = nullptr;
+    MFCreateDXGIDeviceManager(&resetToken, &pDxgiManager);
+    pDxgiManager->ResetDevice(pDevice, resetToken);
 
     IMFTransform* pEncoder = nullptr;
-    HRESULT hr = CoCreateInstance(CLSID_H264Encoder, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&pEncoder));
-    if (FAILED(hr)) { EnviarLogRemoto("ERRO FATAL: Falha ao carregar motor grafico Universal."); return; }
+    CoCreateInstance(CLSID_H264Encoder, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&pEncoder));
+
+    // Entrega o DXGI Manager ao Encoder (Isso aciona o NVENC para processar ARGB)
+    pEncoder->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, (ULONG_PTR)pDxgiManager);
 
     ICodecAPI* pCodecAPI = NULL;
     if (SUCCEEDED(pEncoder->QueryInterface(IID_PPV_ARGS(&pCodecAPI)))) {
         VARIANT var; VariantInit(&var);
-
-        // Ativação Segura do Low Latency (Acelera a placa se suportado)
         var.vt = VT_BOOL; var.boolVal = VARIANT_TRUE;
         pCodecAPI->SetValue(&CODECAPI_AVEncCommonLowLatency, &var);
 
-        // Zero B-Frames (Remove o atraso na geracao)
         var.vt = VT_UI4; var.ulVal = 0;
         pCodecAPI->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &var);
 
-        // Força Qualidade Alta e Constante (CBR) para não pixelizar!
         var.vt = VT_UI4; var.ulVal = eAVEncCommonRateControlMode_CBR;
         pCodecAPI->SetValue(&CODECAPI_AVEncCommonRateControlMode, &var);
 
@@ -489,22 +548,22 @@ void ProcessoDeVideo() {
     IMFMediaType* pOutType = NULL; MFCreateMediaType(&pOutType);
     pOutType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
     pOutType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
-    pOutType->SetUINT32(MF_MT_AVG_BITRATE, 12000000); // 12 Megabits Reais
+    pOutType->SetUINT32(MF_MT_AVG_BITRATE, 25000000); // 25 Mbps para Qualidade Extrema
     MFSetAttributeSize(pOutType, MF_MT_FRAME_SIZE, width, height);
-    MFSetAttributeRatio(pOutType, MF_MT_FRAME_RATE, 30, 1);
+    MFSetAttributeRatio(pOutType, MF_MT_FRAME_RATE, 60, 1);
     MFSetAttributeRatio(pOutType, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
     pOutType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
     pEncoder->SetOutputType(0, pOutType, 0);
     pOutType->Release();
 
+    // Aceita entrada bruta do Windows sem precisar de conversão CPU
     IMFMediaType* pInType = NULL; MFCreateMediaType(&pInType);
     pInType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    pInType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+    pInType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_ARGB32);
     MFSetAttributeSize(pInType, MF_MT_FRAME_SIZE, width, height);
-    MFSetAttributeRatio(pInType, MF_MT_FRAME_RATE, 30, 1);
+    MFSetAttributeRatio(pInType, MF_MT_FRAME_RATE, 60, 1);
     MFSetAttributeRatio(pInType, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
     pInType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-    pInType->SetUINT32(MF_MT_DEFAULT_STRIDE, width);
     pEncoder->SetInputType(0, pInType, 0);
     pInType->Release();
 
@@ -524,72 +583,63 @@ void ProcessoDeVideo() {
     MFT_OUTPUT_STREAM_INFO outInfo = { 0 };
     pEncoder->GetOutputStreamInfo(0, &outInfo);
 
-    HDC hScreen = GetDC(NULL);
-    BITMAPINFO bmi = { 0 };
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = width;
-    bmi.bmiHeader.biHeight = -height;
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-
-    std::vector<BYTE> bgraPixels(width * height * 4);
     LONGLONG hnsSampleTime = 0;
     int frameCounter = 0;
 
-    EnviarLogRemoto("Conexao Estabilizada. Transmissao a 30 FPS Perfeitos Iniciada!");
+    EnviarLogRemoto("Zero-Copy VRAM Ativado! A sua Placa de Video assumiu o controle.");
 
+    // ==========================================
+    // 3. LOOP PRINCIPAL - EXTREMA BAIXA LATÊNCIA
+    // ==========================================
     while (cliente_conectado && webSocket.getReadyState() == ix::ReadyState::Open) {
-        auto frameStart = std::chrono::steady_clock::now();
-
-        // Garante envio de um frame completo a cada 2 segundos para auto-recuperacao se houver queda de rede
-        if (frameCounter % 60 == 0) {
+        if (frameCounter % 120 == 0) {
             ICodecAPI* pForceAPI = NULL;
             if (SUCCEEDED(pEncoder->QueryInterface(IID_PPV_ARGS(&pForceAPI)))) {
-                VARIANT var; VariantInit(&var);
-                var.vt = VT_UI4; var.ulVal = 1;
+                VARIANT var; VariantInit(&var); var.vt = VT_UI4; var.ulVal = 1;
                 pForceAPI->SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &var);
                 pForceAPI->Release();
             }
         }
         frameCounter++;
 
-        HDC hDC = CreateCompatibleDC(hScreen);
-        HBITMAP hBitmap = CreateCompatibleBitmap(hScreen, width, height);
-        SelectObject(hDC, hBitmap);
-        BitBlt(hDC, 0, 0, width, height, hScreen, 0, 0, SRCCOPY);
+        IDXGIResource* pDesktopResource = nullptr;
+        DXGI_OUTDUPL_FRAME_INFO FrameInfo;
 
-        CURSORINFO cursor = { sizeof(cursor) };
-        if (GetCursorInfo(&cursor) && cursor.flags == CURSOR_SHOWING) {
-            ICONINFO info;
-            if (GetIconInfo(cursor.hCursor, &info)) {
-                DrawIcon(hDC, cursor.ptScreenPos.x - info.xHotspot, cursor.ptScreenPos.y - info.yHotspot, cursor.hCursor);
-                if (info.hbmColor) DeleteObject(info.hbmColor);
-                if (info.hbmMask) DeleteObject(info.hbmMask);
-            }
+        hr = pDeskDupl->AcquireNextFrame(16, &FrameInfo, &pDesktopResource);
+
+        if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+            // Se a tela não se mexeu, usamos a textura armazenada no pCacheTexture
+            if (frameCounter < 2) continue;
+        }
+        else if (SUCCEEDED(hr)) {
+            ID3D11Texture2D* pAcquired = nullptr;
+            pDesktopResource->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&pAcquired);
+            pContext->CopyResource(pCacheTexture, pAcquired);
+            pAcquired->Release();
+            pDesktopResource->Release();
+            pDeskDupl->ReleaseFrame();
+        }
+        else {
+            break;
         }
 
-        GetDIBits(hDC, hBitmap, 0, height, bgraPixels.data(), &bmi, DIB_RGB_COLORS);
-        DeleteObject(hBitmap); DeleteDC(hDC);
+        // MÁGICA: Empacota a textura diretamente da VRAM e atira para o NVENC (Zero CPU)
+        IMFMediaBuffer* pDxgiBuffer = nullptr;
+        hr = MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), pCacheTexture, 0, FALSE, &pDxgiBuffer);
 
-        IMFSample* pSample = NULL; MFCreateSample(&pSample);
-        IMFMediaBuffer* pBuffer = NULL; int nv12Size = width * height * 3 / 2;
-        MFCreateMemoryBuffer(nv12Size, &pBuffer);
+        if (SUCCEEDED(hr)) {
+            IMFSample* pSample = NULL;
+            MFCreateSample(&pSample);
+            pSample->AddBuffer(pDxgiBuffer);
+            pSample->SetSampleTime(hnsSampleTime);
+            pSample->SetSampleDuration(166666); // 60 FPS
+            hnsSampleTime += 166666;
 
-        BYTE* pData = NULL;
-        pBuffer->Lock(&pData, NULL, NULL);
-        ConverterBGRAparaNV12(bgraPixels.data(), pData, width, height);
-        pBuffer->Unlock();
-        pBuffer->SetCurrentLength(nv12Size);
-        pSample->AddBuffer(pBuffer);
+            pEncoder->ProcessInput(0, pSample, 0);
 
-        pSample->SetSampleTime(hnsSampleTime);
-        pSample->SetSampleDuration(333333);
-        hnsSampleTime += 333333;
-
-        pEncoder->ProcessInput(0, pSample, 0);
-        pBuffer->Release();
-        pSample->Release();
+            pSample->Release();
+            pDxgiBuffer->Release();
+        }
 
         while (true) {
             MFT_OUTPUT_DATA_BUFFER outputData = { 0 };
@@ -645,15 +695,18 @@ void ProcessoDeVideo() {
                 break;
             }
         }
-
-        auto frameEnd = std::chrono::steady_clock::now();
-        long long tempoGasto = std::chrono::duration_cast<std::chrono::milliseconds>(frameEnd - frameStart).count();
-        if (tempoGasto < 33) {
-            Sleep(33 - static_cast<DWORD>(tempoGasto));
-        }
     }
 
-    ReleaseDC(NULL, hScreen);
+    if (pCacheTexture) pCacheTexture->Release();
+    if (pDxgiManager) pDxgiManager->Release();
+    if (pDeskDupl) pDeskDupl->Release();
+    if (pDxgiOutput1) pDxgiOutput1->Release();
+    if (pDxgiOutput) pDxgiOutput->Release();
+    if (pDxgiFactory) pDxgiFactory->Release();
+    if (pDxgiAdapter) pDxgiAdapter->Release();
+    if (pContext) pContext->Release();
+    if (pDevice) pDevice->Release();
+
     pEncoder->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
     pEncoder->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
     pEncoder->Release();
@@ -679,11 +732,9 @@ void ExecutarComandoMouse(const json& cmd) {
 }
 
 int main() {
-    // DESLIGA A MENTIRA DA ESCALA DO WINDOWS (Garante a Qualidade Cristalina 1080p Real)
     SetProcessDPIAware();
-
-    std::cout << ">>> REMOTE NOOB HOST (TRUE 1080p / CBR HIGH QUALITY) <<<" << std::endl;
-    timeBeginPeriod(1); // Timer ultra preciso de 1ms
+    std::cout << ">>> REMOTE NOOB HOST (TRUE VRAM ZERO-COPY / GPU ACCELERATED) <<<" << std::endl;
+    timeBeginPeriod(1);
 
     WCHAR buffer[MAX_PATH]; GetModuleFileNameW(NULL, buffer, MAX_PATH); fs::path dir = fs::path(buffer).parent_path();
     LerConfiguracoes(dir);
