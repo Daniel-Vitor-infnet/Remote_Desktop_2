@@ -6,20 +6,12 @@ hosts = {}
 viewers = {}   
 
 async def handler(websocket):
-    print(f"[SERVIDOR] Nova conexao estabelecida: {websocket.remote_address}")
+    print(f"[SERVIDOR] Nova conexao: {websocket.remote_address}")
     try:
         async for message in websocket:
-            # Se for DADOS BINÁRIOS (Vídeo), roteia à velocidade da luz
-            if isinstance(message, bytes):
-                for viewer_ws, target_host_id in list(viewers.items()):
-                    if hosts.get(target_host_id) == websocket:
-                        try:
-                            await viewer_ws.send(message)
-                        except:
-                            pass
-                continue
+            if isinstance(message, bytes): 
+                continue # O Servidor não roteia mais vídeo binário!
 
-            # Se for TEXTO (Comandos/Sinalização)
             try:
                 data = json.loads(message)
                 tipo = data.get("type")
@@ -34,20 +26,23 @@ async def handler(websocket):
                     target_id = data.get("target_id")
                     if target_id in hosts:
                         viewers[websocket] = target_id
-                        print(f"[SERVIDOR] Viewer conectou ao Host {target_id}")
+                        print(f"[SERVIDOR] Admin conectou ao Host {target_id}")
                         await websocket.send(json.dumps({"type": "connect_success"}))
                         await hosts[target_id].send(json.dumps({"type": "connected_by_viewer"}))
                     else:
                         await websocket.send(json.dumps({"type": "error", "msg": "Host offline."}))
                         
-                elif tipo == "data":
+                # Roteamento dos convites WebRTC (SDP / ICE Candidates)
+                elif tipo in ["offer", "answer", "candidate"]:
                     target_id = viewers.get(websocket)
-                    if target_id and target_id in hosts:
-                        await hosts[target_id].send(json.dumps({
-                            "type": "data",
-                            "payload": data.get("payload")
-                        }))
-            except Exception as e:
+                    if target_id and target_id in hosts: 
+                        await hosts[target_id].send(message) # Admin -> Host
+                    else:
+                        for viewer_ws, v_target_id in viewers.items():
+                            if hosts.get(v_target_id) == websocket:
+                                await viewer_ws.send(message) # Host -> Admin
+                                break
+            except Exception:
                 pass
 
     except websockets.exceptions.ConnectionClosed:
@@ -68,8 +63,8 @@ async def handler(websocket):
                 del hosts[hw_id]
 
 async def main():
-    print(">>> REMOTE NOOB - SERVIDOR DE SINALIZACAO (ROTEAMENTO DIRETO) <<<")
-    async with websockets.serve(handler, "0.0.0.0", 9314, max_size=20_000_000):
+    print(">>> REMOTE NOOB - SERVIDOR DE SINALIZACAO WEBRTC <<<")
+    async with websockets.serve(handler, "0.0.0.0", 9314):
         await asyncio.Future()
 
 if __name__ == "__main__":

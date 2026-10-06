@@ -1,26 +1,26 @@
 cmake_minimum_required(VERSION 3.15)
+set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "" FORCE)
+
 project(RemoteNoob CXX C)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# --- COMPILAÇÃO ESTÁTICA STANDALONE (/MT - Sem DLLs externas) ---
 if(MSVC)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
     add_compile_options(/MT)
 endif()
 
-# --- GERENCIAMENTO DE DEPENDÊNCIAS VIA FETCHCONTENT ---
 include(FetchContent)
 
-# 1. Biblioteca JSON (nlohmann/json)
+# 1. Biblioteca JSON (Baixamos uma única vez)
 FetchContent_Declare(
     nlohmann_json
     URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz
 )
 FetchContent_MakeAvailable(nlohmann_json)
 
-# 2. Biblioteca WebSocket (IXWebSocket - Sem TLS para compilação rápida)
+# 2. IXWebSocket
 set(USE_TLS OFF CACHE BOOL "" FORCE)
 set(USE_ZLIB OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(
@@ -30,25 +30,51 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(ixwebsocket)
 
-# --- EXECUTÁVEL PRINCIPAL (remote_noob) ---
-add_executable(remote_noob src/client/main.cpp)
+# 3. WebRTC C++ (libdatachannel)
+set(NO_WEBSOCKET ON CACHE BOOL "" FORCE)
+set(NO_MEDIA OFF CACHE BOOL "" FORCE)
+set(NO_TESTS ON CACHE BOOL "" FORCE)
+set(NO_EXAMPLES ON CACHE BOOL "" FORCE)
+set(PLOG_BUILD_SAMPLES OFF CACHE BOOL "" FORCE)
+# --- A MÁGICA CONTRA O CONFLITO ---
+set(USE_SYSTEM_JSON ON CACHE BOOL "" FORCE)
+# ----------------------------------
+
+FetchContent_Declare(
+    libdatachannel
+    GIT_REPOSITORY https://github.com/paullouisageneau/libdatachannel.git
+    GIT_TAG v0.21.2
+)
+FetchContent_MakeAvailable(libdatachannel)
+
+include_directories(src/core)
+
+# --- EXECUTÁVEL: HOST ---
+add_executable(remote_noob src/client/main.cpp src/core/network/webrtc_pipeline.cpp)
 target_link_libraries(remote_noob PRIVATE 
     nlohmann_json::nlohmann_json 
     ixwebsocket 
-    ws2_32 
-    crypt32
+    datachannel-static
+    ws2_32 crypt32 d3d11 dxgi mfplat mfuuid wmcodecdspuuid ole32 winmm evr
 )
 
-# Copia automática do arquivo de configuração para a pasta de saída
 add_custom_command(TARGET remote_noob POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
     "${CMAKE_CURRENT_SOURCE_DIR}/config.json"
     $<TARGET_FILE_DIR:remote_noob>
 )
 
-# --- EXECUTÁVEL DO ATUALIZADOR (remote_noob_update) ---
-add_executable(remote_noob_update src/client/update_main.cpp)
+# --- EXECUTÁVEL: ADMIN ---
+add_executable(remote_noob_admin src/admin/ui_main.cpp src/core/network/webrtc_pipeline.cpp)
+target_link_libraries(remote_noob_admin PRIVATE 
+    nlohmann_json::nlohmann_json 
+    ixwebsocket 
+    datachannel-static
+    ws2_32 crypt32 d3d11 dxgi mfplat mfuuid wmcodecdspuuid ole32 winmm evr user32
+)
 
+# --- EXECUTÁVEL: ATUALIZADOR ---
+add_executable(remote_noob_update src/client/update_main.cpp)
 if(MSVC)
     target_compile_options(remote_noob_update PRIVATE /MT)
 endif()
