@@ -9,10 +9,7 @@ from PyQt6.QtWidgets import QApplication, QLabel, QMainWindow, QVBoxLayout, QWid
 from PyQt6.QtGui import QImage, QPixmap
 from PyQt6.QtCore import pyqtSignal, QObject, Qt
 
-# =======================================================
-# MÁGICA 1: DPI AWARENESS
-# Previne que o Windows embaçe e diminua a resolução
-# =======================================================
+# Habilita o DPI Awareness no Windows para textos nítidos
 try:
     ctypes.windll.shcore.SetProcessDpiAwareness(2)
 except Exception:
@@ -24,10 +21,10 @@ class VideoSignaler(QObject):
 class RemoteNoobClient(QMainWindow):
     def __init__(self, target_id):
         super().__init__()
-        self.setWindowTitle("Remote Noob - True 1080p 60FPS")
+        self.setWindowTitle("Remote Noob - 1080p 60FPS (Hardware Decoded)")
         self.resize(1280, 720)
         
-        self.video_label = QLabel("Conectando ao Host...")
+        self.video_label = QLabel("Aguardando conexao...")
         self.video_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.video_label.setStyleSheet("background-color: black; color: white; font-size: 16px;")
         self.video_label.setScaledContents(False) 
@@ -59,12 +56,12 @@ class RemoteNoobClient(QMainWindow):
 
     async def network_loop(self):
         try:
-            async with websockets.connect("ws://127.0.0.1:9314", max_size=20_000_000) as ws:
+            async with websockets.connect("ws://127.0.0.1:9314", max_size=50_000_000) as ws:
                 await ws.send(json.dumps({"type": "connect", "target_id": self.target_id}))
                 resp = json.loads(await ws.recv())
                 
                 if resp.get("type") == "connect_success":
-                    print("[SUCESSO] Pareado! Extraindo video...")
+                    print("[SUCESSO] Emparelhado! Extraindo video...")
                     await self.receive_video(ws)
                 else:
                     print(f"[ERRO] {resp}")
@@ -72,7 +69,7 @@ class RemoteNoobClient(QMainWindow):
             print(f"[ERRO DE REDE] {e}")
 
     async def receive_video(self, ws):
-        # MÁGICA 2: PyAV Low Latency Decoder Config
+        # Desativa buffers do PyAV para latência zero
         codec = av.CodecContext.create('h264', 'r')
         codec.thread_count = 1
         codec.flags |= getattr(av.codec.context.Flags, 'LOW_DELAY', 8)
@@ -81,15 +78,13 @@ class RemoteNoobClient(QMainWindow):
 
         while True:
             try:
-                msg = await ws.recv()
+                # Ouve o primeiro pacote (espera até 50ms)
+                msg = await asyncio.wait_for(ws.recv(), timeout=0.05)
                 
                 if isinstance(msg, bytes):
                     pacotes = [msg]
                     
-                    # =======================================================
-                    # MÁGICA 3: DRENO DE FILA DO WEBSOCKET
-                    # O timeout baixo purga o buffer do SO, garantindo 0 delay
-                    # =======================================================
+                    # Drenagem de fila segura e super-agressiva para eliminar atraso acumulado
                     while True:
                         try:
                             extra = await asyncio.wait_for(ws.recv(), timeout=0.001)
@@ -109,6 +104,7 @@ class RemoteNoobClient(QMainWindow):
                         except Exception:
                             pass
                     
+                    # Desenha APENAS o frame mais recente na tela (Descarta os velhos da fila)
                     if ultimo_frame is not None:
                         img_array = ultimo_frame.to_ndarray(format='rgb24')
                         height, width, ch = img_array.shape
@@ -119,8 +115,10 @@ class RemoteNoobClient(QMainWindow):
                 else:
                     self.processar_texto(msg)
                     
+            except asyncio.TimeoutError:
+                pass # Tolerância a pequenas demoras sem crashar
             except websockets.exceptions.ConnectionClosed:
-                print("[AVISO] Conexão encerrada pelo Host.")
+                print("[AVISO] Conexao encerrada pelo Host.")
                 break
             except Exception as e:
                 print(f"[FALHA CRITICA NO DECODER] {e}")
@@ -135,7 +133,7 @@ class RemoteNoobClient(QMainWindow):
             pass
 
 if __name__ == "__main__":
-    print(">>> REMOTE NOOB - CONTROLLER (0 DELAY) <<<")
+    print(">>> REMOTE NOOB - CONTROLLER (ZERO DELAY) <<<")
     target = input("ID do PC: ").strip()
     
     app = QApplication(sys.argv)

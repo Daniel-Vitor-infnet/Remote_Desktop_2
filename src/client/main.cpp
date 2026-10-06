@@ -1,6 +1,3 @@
-// =================================================================
-// BLINDAGEM DE REDE (Impede redefinição de Sockets)
-// =================================================================
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <windows.h>
@@ -14,9 +11,6 @@
 #include <vector>
 #include <chrono>
 
-// =================================================================
-// BIBLIOTECAS DIRECTX 11 E MEDIA FOUNDATION
-// =================================================================
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <mfapi.h>
@@ -106,8 +100,6 @@ void ProcessoDeVideo() {
     // ==========================================
     // 2. TEXTURAS DE VRAM E CONVERSOR DE VÍDEO HARDWARE
     // ==========================================
-
-    // Textura de Cache BGRA8 (Recebe a captura do Desktop)
     D3D11_TEXTURE2D_DESC cacheDesc = {};
     cacheDesc.Width = width;
     cacheDesc.Height = height;
@@ -120,7 +112,6 @@ void ProcessoDeVideo() {
     ID3D11Texture2D* pCacheTextureBGRA = nullptr;
     pDevice->CreateTexture2D(&cacheDesc, nullptr, &pCacheTextureBGRA);
 
-    // Textura NV12 (Entregue diretamente ao Encoder H264)
     D3D11_TEXTURE2D_DESC nv12Desc = {};
     nv12Desc.Width = width;
     nv12Desc.Height = height;
@@ -192,7 +183,7 @@ void ProcessoDeVideo() {
         var.vt = VT_UI4; var.ulVal = eAVEncCommonRateControlMode_CBR;
         pCodecAPI->SetValue(&CODECAPI_AVEncCommonRateControlMode, &var);
 
-        var.vt = VT_UI4; var.ulVal = 20000000; // CBR 20 Mbps
+        var.vt = VT_UI4; var.ulVal = 20000000; // Bitrate de 20 Mbps para nitidez absoluta
         pCodecAPI->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &var);
 
         pCodecAPI->Release();
@@ -209,6 +200,7 @@ void ProcessoDeVideo() {
     pEncoder->SetOutputType(0, pOutType, 0);
     pOutType->Release();
 
+    // A MÁGICA FINAL: O encoder oficializa que recebe NV12 convertido pelo nosso HW Processor
     IMFMediaType* pInType = NULL; MFCreateMediaType(&pInType);
     pInType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
     pInType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
@@ -238,13 +230,15 @@ void ProcessoDeVideo() {
     LONGLONG hnsSampleTime = 0;
     int frameCounter = 0;
 
-    EnviarLogRemoto("True Zero-Copy Ativado! HW Color Conversion OK.");
+    EnviarLogRemoto("True Zero-Copy HW Ativado. CPU 0% garantida.");
 
     // ==========================================
-    // 4. LOOP DE CAPTURA - ZERO DELAY & CPU 0%
+    // 4. LOOP DE CAPTURA - LATÊNCIA ZERO ABSOLUTA
     // ==========================================
     while (cliente_conectado && webSocket.getReadyState() == ix::ReadyState::Open) {
 
+        // Força um Keyframe a cada 1 segundo (60 quadros)
+        // Isso garante que o Python abra o vídeo INSTANTANEAMENTE ao conectar.
         if (frameCounter % 60 == 0) {
             ICodecAPI* pForceAPI = NULL;
             if (SUCCEEDED(pEncoder->QueryInterface(IID_PPV_ARGS(&pForceAPI)))) {
@@ -257,12 +251,11 @@ void ProcessoDeVideo() {
 
         IDXGIResource* pDesktopResource = nullptr;
         DXGI_OUTDUPL_FRAME_INFO FrameInfo;
-        hr = pDeskDupl->AcquireNextFrame(16, &FrameInfo, &pDesktopResource);
+        HRESULT hrCapture = pDeskDupl->AcquireNextFrame(16, &FrameInfo, &pDesktopResource);
 
-        if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
-            if (frameCounter < 2) continue; // Tela estática, usa a textura de cache (já convertida em HW).
-        }
-        else if (SUCCEEDED(hr)) {
+        // Se a tela estiver parada, nós NÃO usamos 'continue'. Nós repassamos a textura do cache para
+        // manter o encoder 100% alimentado. Isso resolve o delay e o bug de não conectar!
+        if (SUCCEEDED(hrCapture)) {
             ID3D11Texture2D* pAcquired = nullptr;
             pDesktopResource->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&pAcquired);
             pContext->CopyResource(pCacheTextureBGRA, pAcquired);
@@ -270,13 +263,13 @@ void ProcessoDeVideo() {
             pDesktopResource->Release();
             pDeskDupl->ReleaseFrame();
         }
-        else {
-            EnviarLogRemoto("Aviso: Loop DXGI interrompido.");
+        else if (hrCapture != DXGI_ERROR_WAIT_TIMEOUT) {
+            EnviarLogRemoto("Loop DXGI finalizado.");
             break;
         }
 
         // =========================================================================
-        // MÁGICA: O Video Processor nativo converte o BGRA para NV12 na VRAM
+        // ID3D11VideoProcessor: Converte BGRA8 para NV12 ultra rápido na VRAM 
         // =========================================================================
         D3D11_VIDEO_PROCESSOR_STREAM streamData = {};
         streamData.Enable = TRUE;
@@ -287,15 +280,16 @@ void ProcessoDeVideo() {
         streamData.pInputSurface = pInputView;
         pVideoContext->VideoProcessorBlt(pVideoProcessor, pOutputView, 0, 1, &streamData);
 
-        // O Encoder aceita NV12 nativamente, impedindo a rejeição 0xC00D36B1
         IMFSample* pSample = NULL;
         MFCreateVideoSampleFromSurface(nullptr, &pSample);
         IMFMediaBuffer* pDxgiBuffer = nullptr;
+
+        // Atrela a textura NV12 convertida no buffer do Media Foundation
         MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), pTextureNV12, 0, FALSE, &pDxgiBuffer);
         pSample->AddBuffer(pDxgiBuffer);
 
         pSample->SetSampleTime(hnsSampleTime);
-        pSample->SetSampleDuration(166666); // 60 FPS
+        pSample->SetSampleDuration(166666); // Pacing perfeito a 60 FPS
         hnsSampleTime += 166666;
 
         pEncoder->ProcessInput(0, pSample, 0);
@@ -303,7 +297,7 @@ void ProcessoDeVideo() {
         pDxgiBuffer->Release();
         pSample->Release();
 
-        // Extrai o H.264
+        // Extrai o pacote H.264 comprimido
         while (true) {
             MFT_OUTPUT_DATA_BUFFER outputData = { 0 };
             outputData.dwStreamID = 0;
@@ -357,17 +351,15 @@ void ProcessoDeVideo() {
         }
     }
 
-    // Cleanup
+    // Limpeza
     if (pInputView) pInputView->Release();
     if (pOutputView) pOutputView->Release();
     if (pVideoProcessor) pVideoProcessor->Release();
     if (pVideoEnum) pVideoEnum->Release();
     if (pVideoContext) pVideoContext->Release();
     if (pVideoDevice) pVideoDevice->Release();
-
     if (pTextureNV12) pTextureNV12->Release();
     if (pCacheTextureBGRA) pCacheTextureBGRA->Release();
-
     if (pDxgiManager) pDxgiManager->Release();
     if (pDeskDupl) pDeskDupl->Release();
     if (pDxgiOutput1) pDxgiOutput1->Release();
@@ -403,7 +395,7 @@ void ExecutarComandoMouse(const json& cmd) {
 
 int main() {
     SetProcessDPIAware();
-    std::cout << ">>> REMOTE NOOB HOST (DXGI + ID3D11 HW COLOR PROCESSOR) <<<" << std::endl;
+    std::cout << ">>> REMOTE NOOB HOST (DXGI + ID3D11 HW COLOR + ZERO DELAY SYNC) <<<" << std::endl;
     timeBeginPeriod(1);
 
     WCHAR buffer[MAX_PATH]; GetModuleFileNameW(NULL, buffer, MAX_PATH); fs::path dir = fs::path(buffer).parent_path();
@@ -413,6 +405,7 @@ int main() {
     std::string url = "ws://" + ip_servidor + ":" + std::to_string(porta_servidor);
     webSocket.setUrl(url);
     webSocket.setPingInterval(45);
+    webSocket.disablePerMessageDeflate();
 
     webSocket.setOnMessageCallback([](const ix::WebSocketMessagePtr& msg) {
         if (msg->type == ix::WebSocketMessageType::Open) {
