@@ -38,8 +38,8 @@ ID3D11VideoProcessorEnumerator* g_pVideoEnum = nullptr;
 ID3D11VideoProcessor* g_pVideoProcessor = nullptr;
 ID3D11VideoProcessorOutputView* g_pOutputView = nullptr;
 
-UINT g_videoWidth = 1920;
-UINT g_videoHeight = 1080;
+UINT g_videoWidth = 0;
+UINT g_videoHeight = 0;
 
 ix::WebSocket webSocket;
 std::string target_pc_id;
@@ -106,7 +106,7 @@ bool InicializarHardware(HWND hwnd) {
     MFStartup(MF_VERSION);
     CoCreateInstance(CLSID_CMSH264DecoderMFT, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&g_pDecoder));
 
-    // CORREÇÃO: Habilitar processamento de Hardware D3D11 no Decodificador
+    // CORREÇÃO: Habilitar Processamento D3D11 no Decodificador OBRIGATORIAMENTE
     IMFAttributes* pDecAttributes = nullptr;
     if (SUCCEEDED(g_pDecoder->GetAttributes(&pDecAttributes))) {
         pDecAttributes->SetUINT32(MF_SA_D3D11_AWARE, TRUE);
@@ -156,7 +156,6 @@ void OnVideoPacket(const uint8_t* data, size_t size) {
 
     pBuffer->Release(); pSample->Release();
 
-    // LOOP CONTÍNUO: Extrair quadros até esvaziar o buffer (Crucial para Stream Change)
     while (true) {
         MFT_OUTPUT_DATA_BUFFER outputData = { 0 };
         DWORD status = 0;
@@ -204,7 +203,7 @@ void OnVideoPacket(const uint8_t* data, size_t size) {
                 pNewOutType->Release();
                 std::cout << "[ADMIN] Resolucao H264 mapeada com S_OK (" << g_videoWidth << "x" << g_videoHeight << "). Motor de conversao ativo." << std::endl;
             }
-            continue; // Requisito Obrigatório: Chamar ProcessOutput novamente!
+            continue; // CORREÇÃO OBRIGATÓRIA: Força a extração do quadro logo em seguida!
         }
         else if (hrOut == S_OK && outputData.pSample) {
             std::cout << "[ADMIN] ProcessOutput com S_OK." << std::endl;
@@ -221,9 +220,8 @@ void OnVideoPacket(const uint8_t* data, size_t size) {
                 }
             }
 
-            // CORREÇÃO: Conversão de Cor e Cálculos de Letterboxing (Proporção 1:1 Sem distorção)
+            // CORREÇÃO OBRIGATÓRIA: CÁLCULO DE ASPECT RATIO (Letterbox)
             if (pDecodedTexture && g_pVideoProcessor && g_pOutputView) {
-                
                 ID3D11Texture2D* pBackBuffer = nullptr;
                 g_pSwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&pBackBuffer);
                 D3D11_TEXTURE2D_DESC bbDesc; pBackBuffer->GetDesc(&bbDesc);
@@ -249,7 +247,7 @@ void OnVideoPacket(const uint8_t* data, size_t size) {
 
                 g_pVideoContext->VideoProcessorSetStreamDestRect(g_pVideoProcessor, 0, TRUE, &targetRect);
 
-                // Garante que o fundo da tela (bordas do letterbox) fique 100% Preto
+                // Pinta o fundo de Preto antes de desenhar o vídeo centralizado
                 ID3D11RenderTargetView* pRTV = nullptr;
                 if (SUCCEEDED(g_pDevice->CreateRenderTargetView(pBackBuffer, nullptr, &pRTV))) {
                     float clearColor[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
@@ -361,7 +359,7 @@ int main() {
         ShowWindow(g_hWnd, SW_SHOW);
         
         MSG msg = {};
-        // CORREÇÃO: O Loop ativo mantem o processo consumindo frames recebidos pela thread secundaria
+        // CORREÇÃO: Loop contínuo PeekMessage na thread primária
         while (true) {
             if (PeekMessage(&msg, NULL, 0, 0, PM_REMOVE)) {
                 if (msg.message == WM_QUIT) break;

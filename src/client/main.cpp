@@ -60,7 +60,7 @@ void ProcessoDeVideo() {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     MFStartup(MF_VERSION);
 
-    // CORREÇÃO: Alinhamento OBRIGATÓRIO de Macroblocos (Múltiplos de 16)
+    // Alinhamento Exato a Macroblocos (Múltiplos de 16)
     int raw_width = GetSystemMetrics(SM_CXSCREEN);
     int raw_height = GetSystemMetrics(SM_CYSCREEN);
     int width = (raw_width / 16) * 16;
@@ -130,7 +130,6 @@ void ProcessoDeVideo() {
     IMFTransform* pEncoder = nullptr;
     CoCreateInstance(CLSID_H264Encoder, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&pEncoder));
 
-    // CORREÇÃO OBRIGATÓRIA: Enviar o D3D_MANAGER *ANTES* de configurar os Types.
     UINT resetToken = 0;
     IMFDXGIDeviceManager* pDxgiManager = nullptr;
     MFCreateDXGIDeviceManager(&resetToken, &pDxgiManager);
@@ -169,11 +168,20 @@ void ProcessoDeVideo() {
     pEncoder->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
     pEncoder->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
 
+    // =========================================================================
+    // DUMP DE ARQUIVO H.264 PARA ISOLAMENTO (TESTE DE FUNCIONAMENTO)
+    // =========================================================================
+    std::ofstream h264File("stream.h264", std::ios::binary);
+    if (!h264File.is_open()) {
+        std::cout << "[REMOTE ERRO] Nao foi possivel criar stream.h264" << std::endl;
+    } else {
+        std::cout << "[REMOTE DEBUG] Arquivo de dump stream.h264 criado com sucesso." << std::endl;
+    }
+
     IMFMediaType* pCurrentOutType = NULL;
     if (SUCCEEDED(pEncoder->GetOutputCurrentType(0, &pCurrentOutType))) {
         UINT32 blobSize = 0; BYTE* pBlob = NULL;
         if (SUCCEEDED(pCurrentOutType->GetAllocatedBlob(MF_MT_MPEG_SEQUENCE_HEADER, &pBlob, &blobSize))) {
-            // CORREÇÃO: Garante o Start Code Annex B (0x00000001) nos Headers
             std::vector<uint8_t> headerData;
             if (blobSize >= 4 && pBlob[0] == 0 && pBlob[1] == 0 && pBlob[2] == 0 && pBlob[3] == 1) {
                 headerData.insert(headerData.end(), pBlob, pBlob + blobSize);
@@ -182,23 +190,83 @@ void ProcessoDeVideo() {
                 headerData.insert(headerData.end(), pBlob, pBlob + blobSize);
             }
             std::cout << "[REMOTE] Cabecalhos Mestres H264 (SPS/PPS) Gerados e Enviados! Tamanho Original: " << blobSize << " | Final: " << headerData.size() << " bytes." << std::endl;
+            
             webrtc_pipeline::SendVideoPacket(headerData.data(), headerData.size());
+            
+            if (h264File.is_open()) {
+                h264File.write(reinterpret_cast<const char*>(headerData.data()), headerData.size());
+                h264File.flush();
+            }
+
             CoTaskMemFree(pBlob);
         }
         pCurrentOutType->Release();
     }
 
-    MFT_OUTPUT_STREAM_INFO outInfo = { 0 };
-    pEncoder->GetOutputStreamInfo(0, &outInfo);
     LONGLONG hnsSampleTime = 0;
-    
     int loopCounter = 0;
     unsigned long long frameEnviadoId = 0;
 
-    // Loop Ininterrupto de Captura
+    // Loop Contínuo com padrão MFT Pump (Drenar -> Processar -> Alimentar)
     while (true) {
         if (!webrtc_conectado) { Sleep(50); continue; }
-        
+
+        // =====================================================================
+        // PASSO 1: DRENAGEM (MFT PUMP) - Esvaziar buffers antes de enviar mais
+        // =====================================================================
+        while (true) {
+            MFT_OUTPUT_DATA_BUFFER outputData = { 0 };
+            IMFSample* pOutSample = NULL; MFCreateSample(&pOutSample);
+            IMFMediaBuffer* pOutBuffer = NULL; MFCreateMemoryBuffer(width * height, &pOutBuffer);
+            pOutSample->AddBuffer(pOutBuffer); outputData.pSample = pOutSample;
+
+            DWORD status = 0;
+            HRESULT hrOut = pEncoder->ProcessOutput(0, 1, &outputData, &status);
+
+            if (hrOut == MF_E_TRANSFORM_NEED_MORE_INPUT) {
+                // Buffer vazio. GPU pronta para aceitar o próximo ProcessInput
+                pOutBuffer->Release(); pOutSample->Release(); 
+                break; 
+            }
+            else if (hrOut == MF_E_TRANSFORM_STREAM_CHANGE) {
+                std::cout << "[REMOTE] Transform Stream Change Detectado no Encoder." << std::endl;
+                IMFMediaType* pNewOutType = NULL;
+                if (SUCCEEDED(pEncoder->GetOutputAvailableType(0, 0, &pNewOutType))) { 
+                    pEncoder->SetOutputType(0, pNewOutType, 0); 
+                    pNewOutType->Release(); 
+                }
+                pOutBuffer->Release(); pOutSample->Release(); 
+                continue;
+            }
+            else if (hrOut == S_OK) {
+                IMFMediaBuffer* pResB = NULL; outputData.pSample->ConvertToContiguousBuffer(&pResB);
+                BYTE* pResData = NULL; DWORD resLen = 0;
+                pResB->Lock(&pResData, NULL, &resLen);
+
+                frameEnviadoId++;
+                std::cout << "[REMOTE] Encodado MFT H.264 Frame #" << frameEnviadoId << " | Tamanho: " << resLen << " bytes." << std::endl;
+                std::cout << "[REMOTE] Enviando Frame #" << frameEnviadoId << " pelo video_channel." << std::endl;
+                
+                webrtc_pipeline::SendVideoPacket(pResData, resLen);
+                
+                if (h264File.is_open()) {
+                    h264File.write(reinterpret_cast<const char*>(pResData), resLen);
+                    h264File.flush();
+                }
+
+                pResB->Unlock(); pResB->Release();
+                pOutBuffer->Release(); pOutSample->Release();
+            }
+            else {
+                std::cout << "[REMOTE] Erro no ProcessOutput do Encoder: 0x" << std::hex << hrOut << std::dec << std::endl;
+                pOutBuffer->Release(); pOutSample->Release(); 
+                break;
+            }
+        }
+
+        // =====================================================================
+        // PASSO 2: CAPTURAR E INJETAR - Apenas quando NEED_MORE_INPUT retornar
+        // =====================================================================
         if (loopCounter % 60 == 0) {
             ICodecAPI* pForceAPI = NULL;
             if (SUCCEEDED(pEncoder->QueryInterface(IID_PPV_ARGS(&pForceAPI)))) {
@@ -242,12 +310,15 @@ void ProcessoDeVideo() {
         
         pVideoContext->VideoProcessorBlt(pVideoProcessor, pOutputView, 0, 1, &streamData);
 
-        // CORREÇÃO: Encapsulamento correto do DXGI Surface NV12 no IMFSample
         IMFSample* pSample = NULL; MFCreateSample(&pSample);
         IMFMediaBuffer* pDxgiBuffer = nullptr;
         MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), pTextureNV12, 0, FALSE, &pDxgiBuffer);
         pSample->AddBuffer(pDxgiBuffer);
-        pSample->SetSampleTime(hnsSampleTime); pSample->SetSampleDuration(166666); hnsSampleTime += 166666;
+        
+        // CORREÇÃO: Inclusão imperativa de Carimbos de Tempo e Duração (33.3 ms para 30 FPS)
+        pSample->SetSampleTime(hnsSampleTime); 
+        pSample->SetSampleDuration(333333); 
+        hnsSampleTime += 333333;
 
         HRESULT hrIn = pEncoder->ProcessInput(0, pSample, 0);
         if (FAILED(hrIn)) {
@@ -255,49 +326,11 @@ void ProcessoDeVideo() {
         }
         
         pDxgiBuffer->Release(); pSample->Release();
-
-        while (true) {
-            MFT_OUTPUT_DATA_BUFFER outputData = { 0 };
-            IMFSample* pOutSample = NULL; MFCreateSample(&pOutSample);
-            IMFMediaBuffer* pOutBuffer = NULL; MFCreateMemoryBuffer(width * height, &pOutBuffer);
-            pOutSample->AddBuffer(pOutBuffer); outputData.pSample = pOutSample;
-
-            DWORD status = 0;
-            HRESULT hrOut = pEncoder->ProcessOutput(0, 1, &outputData, &status);
-
-            if (hrOut == MF_E_TRANSFORM_NEED_MORE_INPUT) {
-                pOutBuffer->Release(); pOutSample->Release(); break;
-            }
-            else if (hrOut == MF_E_TRANSFORM_STREAM_CHANGE) {
-                std::cout << "[REMOTE] Transform Stream Change Detectado no Encoder." << std::endl;
-                IMFMediaType* pNewOutType = NULL;
-                if (SUCCEEDED(pEncoder->GetOutputAvailableType(0, 0, &pNewOutType))) { 
-                    pEncoder->SetOutputType(0, pNewOutType, 0); 
-                    pNewOutType->Release(); 
-                }
-                pOutBuffer->Release(); pOutSample->Release(); continue;
-            }
-            else if (hrOut == S_OK) {
-                IMFMediaBuffer* pResB = NULL; outputData.pSample->ConvertToContiguousBuffer(&pResB);
-                BYTE* pResData = NULL; DWORD resLen = 0;
-                pResB->Lock(&pResData, NULL, &resLen);
-
-                frameEnviadoId++;
-                std::cout << "[REMOTE] Encodado MFT H.264 Frame #" << frameEnviadoId << " | Tamanho: " << resLen << " bytes." << std::endl;
-                std::cout << "[REMOTE] Enviando Frame #" << frameEnviadoId << " pelo video_channel." << std::endl;
-                
-                webrtc_pipeline::SendVideoPacket(pResData, resLen);
-
-                pResB->Unlock(); pResB->Release();
-                pOutBuffer->Release(); pOutSample->Release();
-            }
-            else {
-                std::cout << "[REMOTE] Erro no ProcessOutput do Encoder: 0x" << std::hex << hrOut << std::dec << std::endl;
-                pOutBuffer->Release(); pOutSample->Release(); break;
-            }
-        }
     }
 
+    if (h264File.is_open()) {
+        h264File.close();
+    }
     pEncoder->Release(); MFShutdown(); CoUninitialize();
 }
 
@@ -336,6 +369,7 @@ int main() {
     });
 
     ix::initNetSystem();
+    // Coloque o IP da sua infraestrutura aqui
     webSocket.setUrl("ws://192.168.20.110:9314");
     
     webSocket.setOnMessageCallback([](const ix::WebSocketMessagePtr& msg) {
