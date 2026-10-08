@@ -4,11 +4,10 @@
 #endif
 #include <windows.h>
 #include <windowsx.h>
-
 #include <iostream>
 #include <string>
 #include <thread>
-#include <algorithm> 
+#include <algorithm>
 
 #include <d3d11.h>
 #include <dxgi1_2.h>
@@ -32,6 +31,17 @@ ID3D11Device* g_pDevice = nullptr;
 ID3D11DeviceContext* g_pContext = nullptr;
 IDXGISwapChain1* g_pSwapChain = nullptr;
 IMFTransform* g_pDecoder = nullptr;
+
+// Interfaces do Processador de Vídeo (Conversão NV12 -> BGRA)
+ID3D11VideoDevice* g_pVideoDevice = nullptr;
+ID3D11VideoContext* g_pVideoContext = nullptr;
+ID3D11VideoProcessorEnumerator* g_pVideoEnum = nullptr;
+ID3D11VideoProcessor* g_pVideoProcessor = nullptr;
+ID3D11VideoProcessorOutputView* g_pOutputView = nullptr;
+
+UINT g_videoWidth = 0;
+UINT g_videoHeight = 0;
+
 ix::WebSocket webSocket;
 std::string target_pc_id;
 
@@ -74,8 +84,14 @@ bool InicializarHardware(HWND hwnd) {
     int height = rect.bottom - rect.top;
 
     D3D_FEATURE_LEVEL featureLevel;
-    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &g_pDevice, &featureLevel, &g_pContext);
+    UINT creationFlags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+
+    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, creationFlags, nullptr, 0, D3D11_SDK_VERSION, &g_pDevice, &featureLevel, &g_pContext);
     if (FAILED(hr)) return false;
+
+    // Extrai as interfaces de VideoProcessor necessárias para conversão NV12 -> BGRA
+    g_pDevice->QueryInterface(__uuidof(ID3D11VideoDevice), (void**)&g_pVideoDevice);
+    g_pContext->QueryInterface(__uuidof(ID3D11VideoContext), (void**)&g_pVideoContext);
 
     IDXGIDevice* pDxgiDevice = nullptr; g_pDevice->QueryInterface(__uuidof(IDXGIDevice), (void**)&pDxgiDevice);
     IDXGIAdapter* pDxgiAdapter = nullptr; pDxgiDevice->GetParent(__uuidof(IDXGIAdapter), (void**)&pDxgiAdapter);
@@ -92,6 +108,13 @@ bool InicializarHardware(HWND hwnd) {
     MFStartup(MF_VERSION);
     CoCreateInstance(CLSID_CMSH264DecoderMFT, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&g_pDecoder));
 
+    IMFMediaType* pInputType = nullptr;
+    MFCreateMediaType(&pInputType);
+    pInputType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    pInputType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+    g_pDecoder->SetInputType(0, pInputType, 0);
+    pInputType->Release();
+
     UINT resetToken = 0;
     IMFDXGIDeviceManager* pDxgiManager = nullptr;
     MFCreateDXGIDeviceManager(&resetToken, &pDxgiManager);
@@ -103,7 +126,7 @@ bool InicializarHardware(HWND hwnd) {
 }
 
 void OnVideoPacket(const uint8_t* data, size_t size) {
-    if (!g_pDecoder || !g_pContext) return; // Segurança contra crashes em encerramentos
+    if (!g_pDecoder || !g_pSwapChain || !g_pContext) return;
 
     IMFSample* pSample = NULL; MFCreateSample(&pSample);
     IMFMediaBuffer* pBuffer = NULL; MFCreateMemoryBuffer(size, &pBuffer);
@@ -118,59 +141,122 @@ void OnVideoPacket(const uint8_t* data, size_t size) {
     g_pDecoder->ProcessInput(0, pSample, 0);
     pBuffer->Release(); pSample->Release();
 
-    MFT_OUTPUT_DATA_BUFFER outputData = { 0 };
-    DWORD status = 0;
-    HRESULT hr = g_pDecoder->ProcessOutput(0, 1, &outputData, &status);
-    
-    if (hr == S_OK && outputData.pSample) {
-        ID3D11Texture2D* pBackBuffer = nullptr;
-        g_pSwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&pBackBuffer);
+    while (true) {
+        MFT_OUTPUT_DATA_BUFFER outputData = { 0 };
+        DWORD status = 0;
+        HRESULT hr = g_pDecoder->ProcessOutput(0, 1, &outputData, &status);
         
-        IMFMediaBuffer* pOutBuffer = NULL;
-        outputData.pSample->GetBufferByIndex(0, &pOutBuffer);
-        
-        ID3D11Texture2D* pDecodedTexture = nullptr;
-
-        IMFGetService* pGetService = nullptr;
-        if (SUCCEEDED(pOutBuffer->QueryInterface(__uuidof(IMFGetService), (void**)&pGetService))) {
-            pGetService->GetService(LOCAL_MR_BUFFER_SERVICE, __uuidof(ID3D11Texture2D), (void**)&pDecodedTexture);
-            pGetService->Release();
+        if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
+            break; 
         }
+        else if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+            IMFMediaType* pNewOutType = NULL;
+            if (SUCCEEDED(g_pDecoder->GetOutputAvailableType(0, 0, &pNewOutType))) {
+                g_pDecoder->SetOutputType(0, pNewOutType, 0);
+                
+                // Extrai a resolução do fluxo decodificado para configurar o VideoProcessor
+                MFGetAttributeSize(pNewOutType, MF_MT_FRAME_SIZE, &g_videoWidth, &g_videoHeight);
 
-        // SEGURANÇA CRITÍCA ADICIONADA AQUI: Impede o Access Violation (0xC0000005)
-        if (pDecodedTexture && pBackBuffer && g_pContext) {
-            g_pContext->CopyResource(pBackBuffer, pDecodedTexture);
-            pDecodedTexture->Release();
-        } else {
-            if (pDecodedTexture) pDecodedTexture->Release();
+                if (g_pOutputView) { g_pOutputView->Release(); g_pOutputView = nullptr; }
+                if (g_pVideoProcessor) { g_pVideoProcessor->Release(); g_pVideoProcessor = nullptr; }
+                if (g_pVideoEnum) { g_pVideoEnum->Release(); g_pVideoEnum = nullptr; }
+
+                RECT rect; GetClientRect(g_hWnd, &rect);
+                UINT windowW = rect.right - rect.left;
+                UINT windowH = rect.bottom - rect.top;
+
+                // Configura o mapeamento NV12 (Entrada) para BGRA (Janela)
+                D3D11_VIDEO_PROCESSOR_CONTENT_DESC vpDesc = {};
+                vpDesc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+                vpDesc.InputFrameRate = { 60, 1 };
+                vpDesc.InputWidth = g_videoWidth;
+                vpDesc.InputHeight = g_videoHeight;
+                vpDesc.OutputFrameRate = { 60, 1 };
+                vpDesc.OutputWidth = windowW;
+                vpDesc.OutputHeight = windowH;
+                vpDesc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+
+                g_pVideoDevice->CreateVideoProcessorEnumerator(&vpDesc, &g_pVideoEnum);
+                g_pVideoDevice->CreateVideoProcessor(g_pVideoEnum, 0, &g_pVideoProcessor);
+
+                ID3D11Texture2D* pBackBuffer = nullptr;
+                g_pSwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&pBackBuffer);
+
+                D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outDesc = {};
+                outDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+                outDesc.Texture2D.MipSlice = 0;
+                g_pVideoDevice->CreateVideoProcessorOutputView(pBackBuffer, g_pVideoEnum, &outDesc, &g_pOutputView);
+
+                pBackBuffer->Release();
+                pNewOutType->Release();
+                std::cout << "[ADMIN DEBUG] Resolucao H264 mapeada. Motor de conversao NV12 -> BGRA ativo." << std::endl;
+            }
+            continue; 
         }
+        else if (hr == S_OK && outputData.pSample) {
+            static bool win_logged = false;
+            if(!win_logged) { std::cout << ">>> [ADMIN VITORIA] VideoProcessor executou a conversao! Video na tela. <<<" << std::endl; win_logged = true; }
 
-        if (pOutBuffer) pOutBuffer->Release();
-        outputData.pSample->Release();
-        if (pBackBuffer) pBackBuffer->Release();
-        
-        g_pSwapChain->Present(0, 0);
+            IMFMediaBuffer* pOutBuffer = NULL;
+            outputData.pSample->GetBufferByIndex(0, &pOutBuffer);
+            
+            ID3D11Texture2D* pDecodedTexture = nullptr;
+            if (pOutBuffer) {
+                IMFGetService* pGetService = nullptr;
+                if (SUCCEEDED(pOutBuffer->QueryInterface(__uuidof(IMFGetService), (void**)&pGetService))) {
+                    pGetService->GetService(LOCAL_MR_BUFFER_SERVICE, __uuidof(ID3D11Texture2D), (void**)&pDecodedTexture);
+                    pGetService->Release();
+                }
+            }
+
+            // Executa a conversão de cor no hardware (VideoProcessorBlt) em vez do falho CopyResource
+            if (pDecodedTexture && g_pVideoProcessor && g_pOutputView) {
+                D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inDesc = {};
+                inDesc.FourCC = 0;
+                inDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+                inDesc.Texture2D.MipSlice = 0;
+                inDesc.Texture2D.ArraySlice = 0;
+
+                ID3D11VideoProcessorInputView* pInputView = nullptr;
+                if (SUCCEEDED(g_pVideoDevice->CreateVideoProcessorInputView(pDecodedTexture, g_pVideoEnum, &inDesc, &pInputView))) {
+                    D3D11_VIDEO_PROCESSOR_STREAM streamData = {};
+                    streamData.Enable = TRUE;
+                    streamData.pInputSurface = pInputView;
+
+                    g_pVideoContext->VideoProcessorBlt(g_pVideoProcessor, g_pOutputView, 0, 1, &streamData);
+                    pInputView->Release();
+                }
+                pDecodedTexture->Release();
+            }
+
+            if (pOutBuffer) pOutBuffer->Release();
+            outputData.pSample->Release();
+            
+            g_pSwapChain->Present(0, 0);
+            
+            if (outputData.pEvents) outputData.pEvents->Release();
+        }
+        else {
+            if (outputData.pSample) outputData.pSample->Release();
+            if (outputData.pEvents) outputData.pEvents->Release();
+            break;
+        }
     }
 }
 
 int main() {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    std::system("chcp 65001 > nul");
     std::cout << ">>> REMOTE NOOB ADMIN (WEBRTC + DIRECTX) <<<" << std::endl;
-    std::cout << "Digite o ID do PC Host: ";
+    std::cout << "Digite o PIN do PC Host: ";
     std::cin >> target_pc_id;
 
     ix::initNetSystem();
-    webrtc_pipeline::Initialize(webrtc_pipeline::Role::ADMIN, "stun:stun.l.google.com:19302");
     
-    webrtc_pipeline::SetOnSignalingMessage([](const std::string& msg) {
-        if (webSocket.getReadyState() == ix::ReadyState::Open) webSocket.send(msg);
-    });
-    webrtc_pipeline::SetOnVideoPacketReceived(OnVideoPacket);
+    webSocket.setUrl("ws://192.168.20.110:9314");
     
-    webSocket.setUrl("ws://127.0.0.1:9314");
     webSocket.setOnMessageCallback([](const ix::WebSocketMessagePtr& msg) {
         if (msg->type == ix::WebSocketMessageType::Open) {
-            std::cout << "[ADMIN DEBUG] Conectado ao Servidor WebSocket." << std::endl;
             json req = { {"type", "connect"}, {"target_id", target_pc_id} };
             webSocket.send(req.dump());
         }
@@ -179,16 +265,23 @@ int main() {
                 json resposta = json::parse(msg->str);
                 std::string tipo = resposta.value("type", "");
                 
-                // SEGURANÇA: Intercepta hosts offline/pins incorretos
-                if (tipo == "error") {
-                    std::string erroMsg = resposta.value("msg", "Falha de Conexão com o Host.");
-                    std::cout << "[ERRO] " << erroMsg << std::endl;
-                    MessageBoxA(NULL, erroMsg.c_str(), "Remote Noob - Erro", MB_ICONERROR | MB_OK);
-                    exit(1); // Encerra tudo de forma segura imediatamente!
-                }
-                else if (tipo == "connect_success") {
-                    std::cout << "[ADMIN DEBUG] Permissao concedida. Iniciando Tunel UDP!" << std::endl;
+                if (tipo == "connect_success") {
+                    std::cout << "[ADMIN] Handshake aceito! Iniciando motor WebRTC P2P..." << std::endl;
+                    
+                    webrtc_pipeline::SetOnSignalingMessage([](const std::string& sdp_msg) {
+                        if (webSocket.getReadyState() == ix::ReadyState::Open) {
+                            webSocket.send(sdp_msg);
+                        }
+                    });
+                    webrtc_pipeline::SetOnVideoPacketReceived(OnVideoPacket);
+
+                    webrtc_pipeline::Initialize(webrtc_pipeline::Role::ADMIN, "stun:stun.l.google.com:19302");
                     webrtc_pipeline::StartConnection();
+                }
+                else if (tipo == "error") {
+                    std::cout << "\n[ERRO] Falha na conexao: " << resposta.value("msg", "Host Indisponivel") << std::endl;
+                    MessageBoxA(NULL, "O PIN informado esta incorreto ou o Host esta offline.", "Remote Noob - Erro", MB_ICONERROR | MB_OK);
+                    PostQuitMessage(0);
                 }
                 else if (tipo == "offer" || tipo == "answer" || tipo == "candidate") {
                     webrtc_pipeline::ProcessSignalingMessage(msg->str);
@@ -212,6 +305,12 @@ int main() {
         MSG msg = {};
         while (GetMessage(&msg, NULL, 0, 0)) { TranslateMessage(&msg); DispatchMessage(&msg); }
     }
+
+    if (g_pOutputView) g_pOutputView->Release();
+    if (g_pVideoProcessor) g_pVideoProcessor->Release();
+    if (g_pVideoEnum) g_pVideoEnum->Release();
+    if (g_pVideoContext) g_pVideoContext->Release();
+    if (g_pVideoDevice) g_pVideoDevice->Release();
 
     webrtc_pipeline::Shutdown();
     MFShutdown();

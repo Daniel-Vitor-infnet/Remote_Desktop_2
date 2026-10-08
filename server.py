@@ -11,7 +11,6 @@ async def handler(websocket):
     
     try:
         async for message in websocket:
-            # Ignora pacotes binários perdidos caso a placa tente empurrar pelo WebSocket
             if isinstance(message, bytes):
                 continue
 
@@ -19,7 +18,6 @@ async def handler(websocket):
                 data = json.loads(message)
                 tipo = data.get("type")
                 
-                # 1. Registro do Host (Usa o ID Fixo do Windows gerado no C++)
                 if tipo == "register_host":
                     tentativa_id = str(data.get("hardware_id", "")).strip()
                     
@@ -31,13 +29,11 @@ async def handler(websocket):
                     hosts[client_id] = websocket
                     
                     print(f"\n==========================================")
-                    print(f" PIN DO PC SECUNDARIO: {client_id}")
+                    print(f" PIN DO HOST REGISTRADO: {client_id}")
                     print(f"==========================================\n")
                     
-                    # Devolve o handshake para o cliente imprimir e o usuário ver na tela
                     await websocket.send(json.dumps({"type": "handshake", "id": client_id}))
                     
-                # 2. Conexão do Admin
                 elif tipo == "connect":
                     target_id = str(data.get("target_id", "")).strip()
                     if target_id in hosts:
@@ -46,18 +42,16 @@ async def handler(websocket):
                         await websocket.send(json.dumps({"type": "connect_success"}))
                         await hosts[target_id].send(json.dumps({"type": "connected_by_viewer"}))
                     else:
-                        # Este é o erro que o Admin C++ agora escuta para evitar o Crash!
-                        await websocket.send(json.dumps({"type": "error", "msg": "Host offline ou PIN incorreto."}))
+                        await websocket.send(json.dumps({"type": "error", "msg": "Host offline."}))
                         
-                # 3. ROTEAMENTO WEBRTC (Troca de Conexões SDP UDP)
                 elif tipo in ["offer", "answer", "candidate"]:
                     target_id = viewers.get(websocket)
                     if target_id and target_id in hosts: 
-                        await hosts[target_id].send(message) # Admin -> Host
+                        await hosts[target_id].send(message)
                     else:
                         for viewer_ws, v_target_id in list(viewers.items()):
                             if hosts.get(v_target_id) == websocket:
-                                await viewer_ws.send(message) # Host -> Admin
+                                await viewer_ws.send(message)
                                 break
             except Exception as e:
                 pass
@@ -81,7 +75,6 @@ async def handler(websocket):
 
 async def main():
     print(">>> REMOTE NOOB - SERVIDOR WEBRTC (ID FIXO POR HARDWARE) <<<")
-    # max_size configurado para suportar pacotes SDP largos do WebRTC
     async with websockets.serve(handler, "0.0.0.0", 9314, max_size=20_000_000):
         await asyncio.Future()
 
