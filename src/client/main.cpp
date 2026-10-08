@@ -1,70 +1,101 @@
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <windows.h>
-#include <mmsystem.h>
 #include <iostream>
 #include <fstream>
 #include <filesystem>
 #include <thread>
 #include <vector>
+#include <string>
+#include <functional>
 
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <mfapi.h>
+#include <mfidl.h>
 #include <mftransform.h>
 #include <mferror.h>
 #include <wmcodecdsp.h>
-#include <codecapi.h>
-#include <strmif.h>
-
-#pragma comment(lib, "ws2_32.lib")
-#pragma comment(lib, "d3d11.lib")
-#pragma comment(lib, "dxgi.lib")
-#pragma comment(lib, "mfplat.lib")
-#pragma comment(lib, "mfuuid.lib")
-#pragma comment(lib, "wmcodecdspuuid.lib")
-#pragma comment(lib, "ole32.lib")
-#pragma comment(lib, "winmm.lib")
 
 #include <nlohmann/json.hpp>
 #include <ixwebsocket/IXWebSocket.h>
 #include <ixwebsocket/IXNetSystem.h>
-#include "network/webrtc_pipeline.hpp"
+#include "../core/network/webrtc_pipeline.hpp"
 
 namespace fs = std::filesystem;
 using json = nlohmann::json;
 
-std::string ip_servidor = "";
-int porta_servidor = 0;
+std::string ip_servidor = "127.0.0.1";
+int porta_servidor = 9314;
 ix::WebSocket webSocket;
-bool cliente_conectado = false;
 bool webrtc_conectado = false;
+bool encoder_iniciado = false;
 
 static const GUID CLSID_H264Encoder = { 0x6ca50344, 0x051a, 0x4ded, { 0x97, 0x79, 0xa4, 0x33, 0x05, 0x16, 0x5e, 0x35 } };
 
+// --- GERA O ID FIXO BASEADO NO REGISTRO DO WINDOWS ---
 std::string ObterIdFixoDoWindows() {
-    HKEY hKey; char buffer[256]; DWORD bufferSize = sizeof(buffer);
-    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Cryptography", 0, KEY_READ | KEY_WOW64_64KEY, &hKey) == ERROR_SUCCESS) {
+    HKEY hKey;
+    char buffer[256];
+    DWORD bufferSize = sizeof(buffer);
+
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, 
+                      "SOFTWARE\\Microsoft\\Cryptography", 
+                      0, KEY_READ | KEY_WOW64_64KEY, &hKey) == ERROR_SUCCESS) {
+        
         if (RegQueryValueExA(hKey, "MachineGuid", NULL, NULL, (LPBYTE)buffer, &bufferSize) == ERROR_SUCCESS) {
-            RegCloseKey(hKey); size_t hash = std::hash<std::string>{}(std::string(buffer)); return std::to_string(100000000 + (hash % 900000000));
-        } RegCloseKey(hKey);
-    } return "123456789";
+            RegCloseKey(hKey);
+            size_t hash = std::hash<std::string>{}(std::string(buffer));
+            uint32_t id9 = 100000000 + (hash % 900000000);
+            return std::to_string(id9);
+        }
+        RegCloseKey(hKey);
+    }
+    return "123456789"; // Fallback seguro
+}
+
+// --- CONVERTE EVENTOS DO WEBRTC (PROPORÇÃO) EM CLIQUES FÍSICOS ---
+void ExecutarComandoMouse(const std::string& json_data) {
+    try {
+        json cmd = json::parse(json_data);
+        std::string acao = cmd.value("action", "");
+        
+        if (acao == "mouse_move") {
+            float x_rel = cmd.value("x_rel", 0.0f);
+            float y_rel = cmd.value("y_rel", 0.0f);
+            int x = static_cast<int>(x_rel * GetSystemMetrics(SM_CXSCREEN));
+            int y = static_cast<int>(y_rel * GetSystemMetrics(SM_CYSCREEN));
+            SetCursorPos(x, y);
+        }
+        else if (acao == "mouse_down") {
+            INPUT input = {0};
+            input.type = INPUT_MOUSE;
+            input.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+            SendInput(1, &input, sizeof(INPUT));
+        }
+        else if (acao == "mouse_up") {
+            INPUT input = {0};
+            input.type = INPUT_MOUSE;
+            input.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+            SendInput(1, &input, sizeof(INPUT));
+        }
+    } catch (...) {} // Ignora falhas de parsing para não derrubar o video
 }
 
 void ProcessoDeVideo() {
+    std::cout << "[HOST DEBUG] Thread de Video Iniciada." << std::endl;
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     MFStartup(MF_VERSION);
 
     int width = (GetSystemMetrics(SM_CXSCREEN) / 2) * 2;
     int height = (GetSystemMetrics(SM_CYSCREEN) / 2) * 2;
+    std::cout << "[HOST DEBUG] Resolucao travada em: " << width << "x" << height << std::endl;
 
     ID3D11Device* pDevice = nullptr;
     ID3D11DeviceContext* pContext = nullptr;
     D3D_FEATURE_LEVEL featureLevel;
-    UINT creationFlags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
-
-    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, creationFlags, nullptr, 0, D3D11_SDK_VERSION, &pDevice, &featureLevel, &pContext);
-    if (FAILED(hr)) return;
+    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &pDevice, &featureLevel, &pContext);
+    if (FAILED(hr)) { std::cout << "[HOST ERRO] Falha D3D11CreateDevice" << std::endl; return; }
 
     IDXGIDevice* pDxgiDevice = nullptr; pDevice->QueryInterface(__uuidof(IDXGIDevice), (void**)&pDxgiDevice);
     IDXGIAdapter* pDxgiAdapter = nullptr; pDxgiDevice->GetParent(__uuidof(IDXGIAdapter), (void**)&pDxgiAdapter);
@@ -74,7 +105,7 @@ void ProcessoDeVideo() {
 
     IDXGIOutputDuplication* pDeskDupl = nullptr;
     hr = pDxgiOutput1->DuplicateOutput(pDevice, &pDeskDupl);
-    if (FAILED(hr)) return;
+    if (FAILED(hr)) { std::cout << "[HOST ERRO] Falha DuplicateOutput. Monitor sem sinal?" << std::endl; return; }
 
     D3D11_TEXTURE2D_DESC cacheDesc = {};
     cacheDesc.Width = width; cacheDesc.Height = height; cacheDesc.MipLevels = 1; cacheDesc.ArraySize = 1;
@@ -121,19 +152,11 @@ void ProcessoDeVideo() {
     CoCreateInstance(CLSID_H264Encoder, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&pEncoder));
     pEncoder->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, (ULONG_PTR)pDxgiManager);
 
-    ICodecAPI* pCodecAPI = NULL;
-    if (SUCCEEDED(pEncoder->QueryInterface(IID_PPV_ARGS(&pCodecAPI)))) {
-        VARIANT var; VariantInit(&var);
-        var.vt = VT_BOOL; var.boolVal = VARIANT_TRUE; pCodecAPI->SetValue(&CODECAPI_AVEncCommonLowLatency, &var);
-        var.vt = VT_UI4; var.ulVal = 0; pCodecAPI->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &var);
-        var.vt = VT_UI4; var.ulVal = eAVEncCommonRateControlMode_CBR; pCodecAPI->SetValue(&CODECAPI_AVEncCommonRateControlMode, &var);
-        var.vt = VT_UI4; var.ulVal = 20000000; pCodecAPI->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &var); // 20 Mbps CBR
-        pCodecAPI->Release();
-    }
+    std::cout << "[HOST DEBUG] Configurando Media Foundation..." << std::endl;
 
     IMFMediaType* pOutType = NULL; MFCreateMediaType(&pOutType);
     pOutType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video); pOutType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
-    pOutType->SetUINT32(MF_MT_AVG_BITRATE, 20000000);
+    pOutType->SetUINT32(MF_MT_AVG_BITRATE, 15000000); // Latência super baixa
     MFSetAttributeSize(pOutType, MF_MT_FRAME_SIZE, width, height); MFSetAttributeRatio(pOutType, MF_MT_FRAME_RATE, 60, 1);
     MFSetAttributeRatio(pOutType, MF_MT_PIXEL_ASPECT_RATIO, 1, 1); pOutType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
     pEncoder->SetOutputType(0, pOutType, 0); pOutType->Release();
@@ -151,7 +174,8 @@ void ProcessoDeVideo() {
     if (SUCCEEDED(pEncoder->GetOutputCurrentType(0, &pCurrentOutType))) {
         UINT32 blobSize = 0; BYTE* pBlob = NULL;
         if (SUCCEEDED(pCurrentOutType->GetAllocatedBlob(MF_MT_MPEG_SEQUENCE_HEADER, &pBlob, &blobSize))) {
-            webrtc_pipeline::SendVideoPacket(pBlob, blobSize); // Manda o cabeçalho
+            std::cout << "[HOST DEBUG] Cabecalhos SPS/PPS Gerados! " << blobSize << " bytes." << std::endl;
+            webrtc_pipeline::SendVideoPacket(pBlob, blobSize);
             CoTaskMemFree(pBlob);
         }
         pCurrentOutType->Release();
@@ -161,22 +185,10 @@ void ProcessoDeVideo() {
     pEncoder->GetOutputStreamInfo(0, &outInfo);
 
     LONGLONG hnsSampleTime = 0;
-    int frameCounter = 0;
+    std::cout << "[HOST DEBUG] Sistema de Captura rodando. Aguardando UDP..." << std::endl;
 
-    std::cout << "[HOST] Captura DXGI iniciada. Aguardando canal UDP..." << std::endl;
-
-    while (cliente_conectado) {
+    while (true) {
         if (!webrtc_conectado) { Sleep(50); continue; }
-
-        if (frameCounter % 60 == 0) {
-            ICodecAPI* pForceAPI = NULL;
-            if (SUCCEEDED(pEncoder->QueryInterface(IID_PPV_ARGS(&pForceAPI)))) {
-                VARIANT var; VariantInit(&var); var.vt = VT_UI4; var.ulVal = 1;
-                pForceAPI->SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &var);
-                pForceAPI->Release();
-            }
-        }
-        frameCounter++;
 
         IDXGIResource* pDesktopResource = nullptr;
         DXGI_OUTDUPL_FRAME_INFO FrameInfo;
@@ -188,14 +200,14 @@ void ProcessoDeVideo() {
             pContext->CopyResource(pCacheTextureBGRA, pAcquired);
             pAcquired->Release(); pDesktopResource->Release(); pDeskDupl->ReleaseFrame();
         } else if (hrCapture != DXGI_ERROR_WAIT_TIMEOUT) {
-            break;
+            std::cout << "[HOST ERRO] Conexao com a Tela Perdida." << std::endl; break;
         }
 
         D3D11_VIDEO_PROCESSOR_STREAM streamData = {};
         streamData.Enable = TRUE; streamData.pInputSurface = pInputView;
         pVideoContext->VideoProcessorBlt(pVideoProcessor, pOutputView, 0, 1, &streamData);
 
-        IMFSample* pSample = NULL; MFCreateVideoSampleFromSurface(nullptr, &pSample);
+        IMFSample* pSample = NULL; MFCreateSample(&pSample);
         IMFMediaBuffer* pDxgiBuffer = nullptr;
         MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), pTextureNV12, 0, FALSE, &pDxgiBuffer);
         pSample->AddBuffer(pDxgiBuffer);
@@ -206,39 +218,34 @@ void ProcessoDeVideo() {
 
         while (true) {
             MFT_OUTPUT_DATA_BUFFER outputData = { 0 };
-            IMFSample* pOutSample = NULL; IMFMediaBuffer* pOutBuffer = NULL;
-
-            if (!(outInfo.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES)) {
-                MFCreateSample(&pOutSample);
-                DWORD bufferSize = outInfo.cbSize > 0 ? outInfo.cbSize : (width * height);
-                MFCreateMemoryBuffer(bufferSize, &pOutBuffer);
-                pOutSample->AddBuffer(pOutBuffer); outputData.pSample = pOutSample;
-            }
+            IMFSample* pOutSample = NULL; MFCreateSample(&pOutSample);
+            IMFMediaBuffer* pOutBuffer = NULL; MFCreateMemoryBuffer(width * height, &pOutBuffer);
+            pOutSample->AddBuffer(pOutBuffer); outputData.pSample = pOutSample;
 
             DWORD status = 0;
             HRESULT hrOut = pEncoder->ProcessOutput(0, 1, &outputData, &status);
 
             if (hrOut == MF_E_TRANSFORM_NEED_MORE_INPUT) {
-                if (pOutBuffer) pOutBuffer->Release(); if (pOutSample) pOutSample->Release(); break;
+                pOutBuffer->Release(); pOutSample->Release(); break;
             }
             else if (hrOut == MF_E_TRANSFORM_STREAM_CHANGE) {
+                std::cout << "[HOST DEBUG] Atualizando Formato do Encoder..." << std::endl;
                 IMFMediaType* pNewOutType = NULL;
                 if (SUCCEEDED(pEncoder->GetOutputAvailableType(0, 0, &pNewOutType))) { pEncoder->SetOutputType(0, pNewOutType, 0); pNewOutType->Release(); }
-                if (pOutBuffer) pOutBuffer->Release(); if (pOutSample) pOutSample->Release(); continue;
+                pOutBuffer->Release(); pOutSample->Release(); continue;
             }
             else if (hrOut == S_OK) {
-                IMFMediaBuffer* pResBuffer = NULL;
-                outputData.pSample->ConvertToContiguousBuffer(&pResBuffer);
+                IMFMediaBuffer* pResBuffer = NULL; outputData.pSample->ConvertToContiguousBuffer(&pResBuffer);
                 BYTE* pResData = NULL; DWORD resLen = 0;
                 pResBuffer->Lock(&pResData, NULL, &resLen);
 
                 webrtc_pipeline::SendVideoPacket(pResData, resLen);
 
                 pResBuffer->Unlock(); pResBuffer->Release();
-                if (pOutBuffer) pOutBuffer->Release(); if (pOutSample) pOutSample->Release();
+                pOutBuffer->Release(); pOutSample->Release();
             }
             else {
-                if (pOutBuffer) pOutBuffer->Release(); if (pOutSample) pOutSample->Release(); break;
+                pOutBuffer->Release(); pOutSample->Release(); break;
             }
         }
     }
@@ -246,62 +253,28 @@ void ProcessoDeVideo() {
     pEncoder->Release(); MFShutdown(); CoUninitialize();
 }
 
-void LerConfiguracoes(const fs::path& exeDir) {
-    fs::path configPath = exeDir / L"config.json"; std::ifstream arquivo(configPath);
-    if (arquivo.is_open()) {
-        try { json dados = json::parse(arquivo); ip_servidor = dados["remote_noob_config"]["network"]["signaling_server_ip"]; porta_servidor = dados["remote_noob_config"]["network"]["signaling_server_port"]; }
-        catch (...) {}
-    }
-}
-
-void ExecutarComandoMouse(const std::string& jsonData) {
-    try {
-        json cmd = json::parse(jsonData);
-        std::string acao = cmd.value("action", "");
-        if (acao == "mouse_move") {
-            int x = static_cast<int>(cmd.value("x_rel", 0.0f) * GetSystemMetrics(SM_CXSCREEN));
-            int y = static_cast<int>(cmd.value("y_rel", 0.0f) * GetSystemMetrics(SM_CYSCREEN));
-            SetCursorPos(x, y);
-        }
-        else if (acao == "mouse_down") {
-            INPUT input = {0}; input.type = INPUT_MOUSE;
-            input.mi.dwFlags = (cmd.value("button", "left") == "left") ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_RIGHTDOWN;
-            SendInput(1, &input, sizeof(INPUT));
-        }
-        else if (acao == "mouse_up") {
-            INPUT input = {0}; input.type = INPUT_MOUSE;
-            input.mi.dwFlags = (cmd.value("button", "left") == "left") ? MOUSEEVENTF_LEFTUP : MOUSEEVENTF_RIGHTUP;
-            SendInput(1, &input, sizeof(INPUT));
-        }
-    } catch(...) {}
-}
-
 int main() {
-    SetProcessDPIAware();
-    std::cout << ">>> REMOTE NOOB HOST (WEBRTC UDP + HW ENCODE) <<<" << std::endl;
-    timeBeginPeriod(1);
-
-    WCHAR buffer[MAX_PATH]; GetModuleFileNameW(NULL, buffer, MAX_PATH); fs::path dir = fs::path(buffer).parent_path();
-    LerConfiguracoes(dir);
-    
+    std::cout << ">>> REMOTE NOOB HOST (HW ENCODE EXTREMO) <<<" << std::endl;
     webrtc_pipeline::Initialize(webrtc_pipeline::Role::HOST, "stun:stun.l.google.com:19302");
     
+    // Liga o pipeline WebRTC à função de input do Windows
+    webrtc_pipeline::SetOnDataReceived(ExecutarComandoMouse);
+
     webrtc_pipeline::SetOnSignalingMessage([](const std::string& msg) {
         if (webSocket.getReadyState() == ix::ReadyState::Open) webSocket.send(msg);
     });
-    webrtc_pipeline::SetOnDataReceived([](const std::string& msg) {
-        ExecutarComandoMouse(msg);
-    });
     webrtc_pipeline::SetOnConnected([]() {
+        std::cout << "[HOST DEBUG] WebRTC Conectado! Liberando GPU..." << std::endl;
         webrtc_conectado = true;
     });
 
     ix::initNetSystem();
-    std::string url = "ws://" + ip_servidor + ":" + std::to_string(porta_servidor);
-    webSocket.setUrl(url);
+    webSocket.setUrl("ws://" + ip_servidor + ":" + std::to_string(porta_servidor));
+    webSocket.setPingInterval(45);
     
     webSocket.setOnMessageCallback([](const ix::WebSocketMessagePtr& msg) {
         if (msg->type == ix::WebSocketMessageType::Open) {
+            std::cout << "[HOST DEBUG] WebSocket Conectado ao Servidor." << std::endl;
             json reg = { {"type", "register_host"}, {"hardware_id", ObterIdFixoDoWindows()} };
             webSocket.send(reg.dump());
         }
@@ -310,13 +283,18 @@ int main() {
                 json resposta = json::parse(msg->str);
                 std::string tipo = resposta.value("type", "");
                 
-                if (tipo == "connected_by_viewer") {
-                    cliente_conectado = true;
-                    std::thread(ProcessoDeVideo).detach();
+                // Exibe o PIN Unico Fixo para o Usuario
+                if (tipo == "handshake") {
+                    std::cout << "\n==========================================" << std::endl;
+                    std::cout << " MEU ID DO REMOTE NOOB: " << resposta.value("id", "ERRO") << std::endl;
+                    std::cout << "==========================================\n" << std::endl;
                 }
-                else if (tipo == "peer_disconnected") {
-                    cliente_conectado = false;
-                    webrtc_conectado = false;
+                else if (tipo == "error") {
+                    std::cout << "\n[ERRO DO SERVIDOR] " << resposta.value("msg", "Desconhecido") << std::endl;
+                }
+                else if (tipo == "connected_by_viewer" && !encoder_iniciado) {
+                    encoder_iniciado = true;
+                    std::thread(ProcessoDeVideo).detach();
                 }
                 else if (tipo == "offer" || tipo == "answer" || tipo == "candidate") {
                     webrtc_pipeline::ProcessSignalingMessage(msg->str);
@@ -328,7 +306,5 @@ int main() {
 
     webSocket.start();
     while (true) Sleep(1000);
-
-    timeEndPeriod(1);
     return 0;
 }

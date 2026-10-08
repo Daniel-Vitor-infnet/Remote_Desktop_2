@@ -1,13 +1,19 @@
 #define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <windowsx.h>
+
 #include <iostream>
 #include <string>
 #include <thread>
+#include <algorithm> 
 
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <mfapi.h>
+#include <mfidl.h> 
 #include <mftransform.h>
 #include <mferror.h>
 #include <wmcodecdsp.h>
@@ -15,9 +21,11 @@
 #include <nlohmann/json.hpp>
 #include <ixwebsocket/IXWebSocket.h>
 #include <ixwebsocket/IXNetSystem.h>
-#include "network/webrtc_pipeline.hpp"
+#include "../core/network/webrtc_pipeline.hpp"
 
 using json = nlohmann::json;
+
+static const GUID LOCAL_MR_BUFFER_SERVICE = { 0xa5c6c53f, 0xc202, 0x4aa5, { 0x96, 0x92, 0xa7, 0x51, 0x00, 0x18, 0xa5, 0xe5 } };
 
 HWND g_hWnd = nullptr;
 ID3D11Device* g_pDevice = nullptr;
@@ -29,8 +37,8 @@ std::string target_pc_id;
 
 void EnviarComandoMouseWebRTC(int x, int y, int screen_width, int screen_height) {
     if (screen_width <= 0 || screen_height <= 0) return;
-    float x_rel = max(0.0f, min(1.0f, static_cast<float>(x) / screen_width));
-    float y_rel = max(0.0f, min(1.0f, static_cast<float>(y) / screen_height));
+    float x_rel = std::max(0.0f, std::min(1.0f, static_cast<float>(x) / screen_width));
+    float y_rel = std::max(0.0f, std::min(1.0f, static_cast<float>(y) / screen_height));
 
     json payload = { {"action", "mouse_move"}, {"x_rel", x_rel}, {"y_rel", y_rel} };
     webrtc_pipeline::SendDataMessage(payload.dump());
@@ -95,7 +103,7 @@ bool InicializarHardware(HWND hwnd) {
 }
 
 void OnVideoPacket(const uint8_t* data, size_t size) {
-    if (!g_pDecoder) return;
+    if (!g_pDecoder || !g_pContext) return; // Segurança contra crashes em encerramentos
 
     IMFSample* pSample = NULL; MFCreateSample(&pSample);
     IMFMediaBuffer* pBuffer = NULL; MFCreateMemoryBuffer(size, &pBuffer);
@@ -122,23 +130,32 @@ void OnVideoPacket(const uint8_t* data, size_t size) {
         outputData.pSample->GetBufferByIndex(0, &pOutBuffer);
         
         ID3D11Texture2D* pDecodedTexture = nullptr;
-        MFGetService(pOutBuffer, MR_BUFFER_SERVICE, __uuidof(ID3D11Texture2D), (void**)&pDecodedTexture);
 
-        if (pDecodedTexture) {
+        IMFGetService* pGetService = nullptr;
+        if (SUCCEEDED(pOutBuffer->QueryInterface(__uuidof(IMFGetService), (void**)&pGetService))) {
+            pGetService->GetService(LOCAL_MR_BUFFER_SERVICE, __uuidof(ID3D11Texture2D), (void**)&pDecodedTexture);
+            pGetService->Release();
+        }
+
+        // SEGURANÇA CRITÍCA ADICIONADA AQUI: Impede o Access Violation (0xC0000005)
+        if (pDecodedTexture && pBackBuffer && g_pContext) {
             g_pContext->CopyResource(pBackBuffer, pDecodedTexture);
             pDecodedTexture->Release();
+        } else {
+            if (pDecodedTexture) pDecodedTexture->Release();
         }
 
         if (pOutBuffer) pOutBuffer->Release();
         outputData.pSample->Release();
         if (pBackBuffer) pBackBuffer->Release();
         
-        g_pSwapChain->Present(0, 0); // V-Sync = 0 (Latência Zero)
+        g_pSwapChain->Present(0, 0);
     }
 }
 
 int main() {
-    std::cout << ">>> REMOTE NOOB ADMIN (WEBRTC HW DECODER) <<<" << std::endl;
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    std::cout << ">>> REMOTE NOOB ADMIN (WEBRTC + DIRECTX) <<<" << std::endl;
     std::cout << "Digite o ID do PC Host: ";
     std::cin >> target_pc_id;
 
@@ -153,6 +170,7 @@ int main() {
     webSocket.setUrl("ws://127.0.0.1:9314");
     webSocket.setOnMessageCallback([](const ix::WebSocketMessagePtr& msg) {
         if (msg->type == ix::WebSocketMessageType::Open) {
+            std::cout << "[ADMIN DEBUG] Conectado ao Servidor WebSocket." << std::endl;
             json req = { {"type", "connect"}, {"target_id", target_pc_id} };
             webSocket.send(req.dump());
         }
@@ -160,8 +178,16 @@ int main() {
             try {
                 json resposta = json::parse(msg->str);
                 std::string tipo = resposta.value("type", "");
-                if (tipo == "connect_success") {
-                    std::cout << "[ADMIN] Handshake inicial aceito. Iniciando tunel UDP..." << std::endl;
+                
+                // SEGURANÇA: Intercepta hosts offline/pins incorretos
+                if (tipo == "error") {
+                    std::string erroMsg = resposta.value("msg", "Falha de Conexão com o Host.");
+                    std::cout << "[ERRO] " << erroMsg << std::endl;
+                    MessageBoxA(NULL, erroMsg.c_str(), "Remote Noob - Erro", MB_ICONERROR | MB_OK);
+                    exit(1); // Encerra tudo de forma segura imediatamente!
+                }
+                else if (tipo == "connect_success") {
+                    std::cout << "[ADMIN DEBUG] Permissao concedida. Iniciando Tunel UDP!" << std::endl;
                     webrtc_pipeline::StartConnection();
                 }
                 else if (tipo == "offer" || tipo == "answer" || tipo == "candidate") {
@@ -179,7 +205,7 @@ int main() {
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
     RegisterClassW(&wc);
 
-    g_hWnd = CreateWindowExW(0, L"RemoteNoobAdminClass", L"Remote Noob Admin - True 1080p 60FPS", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1280, 720, NULL, NULL, GetModuleHandle(NULL), NULL);
+    g_hWnd = CreateWindowExW(0, L"RemoteNoobAdminClass", L"Remote Noob Admin - True 1080p DX11", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1280, 720, NULL, NULL, GetModuleHandle(NULL), NULL);
     
     if (g_hWnd && InicializarHardware(g_hWnd)) {
         ShowWindow(g_hWnd, SW_SHOW);
