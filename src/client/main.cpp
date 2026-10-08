@@ -48,31 +48,34 @@ std::string ObterIdFixoDoWindows() {
 }
 
 void ProcessoDeVideo() {
-    std::cout << "[HOST DEBUG] Thread de Video Aguardando Conexao P2P..." << std::endl;
+    std::cout << "[REMOTE] Thread de Video Aguardando Conexao P2P..." << std::endl;
     
-    // CORREÇÃO CRÍTICA 1: Segura o motor gráfico até a rede UDP estar 100% conectada
     while (!webrtc_conectado) {
         Sleep(100);
     }
-    Sleep(1000); // Dá 1 segundo extra para os canais de dados (DataChannels) abrirem completamente
+    Sleep(1000); 
     
-    std::cout << "[HOST DEBUG] P2P Pronto! Inicializando Motor Grafico e VRAM..." << std::endl;
+    std::cout << "[REMOTE] P2P Pronto! Inicializando Motor Grafico e VRAM..." << std::endl;
 
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     MFStartup(MF_VERSION);
 
-    int width = (GetSystemMetrics(SM_CXSCREEN) / 2) * 2;
-    int height = (GetSystemMetrics(SM_CYSCREEN) / 2) * 2;
+    // CORREÇÃO: Alinhamento OBRIGATÓRIO de Macroblocos (Múltiplos de 16)
+    int raw_width = GetSystemMetrics(SM_CXSCREEN);
+    int raw_height = GetSystemMetrics(SM_CYSCREEN);
+    int width = (raw_width / 16) * 16;
+    int height = (raw_height / 16) * 16;
+    
+    std::cout << "[REMOTE] Resolucao travada e alinhada para GPU: " << width << "x" << height << std::endl;
 
     ID3D11Device* pDevice = nullptr;
     ID3D11DeviceContext* pContext = nullptr;
     D3D_FEATURE_LEVEL featureLevel;
     
-    // Flags de Suporte obrigatórias para DXGI e Vídeo MFT
     UINT creationFlags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
     
     HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, creationFlags, nullptr, 0, D3D11_SDK_VERSION, &pDevice, &featureLevel, &pContext);
-    if (FAILED(hr)) { std::cout << "[HOST ERRO] Falha ao criar dispositivo D3D11." << std::endl; return; }
+    if (FAILED(hr)) { std::cout << "[REMOTE] Falha ao criar dispositivo D3D11." << std::endl; return; }
 
     IDXGIDevice* pDxgiDevice = nullptr; pDevice->QueryInterface(__uuidof(IDXGIDevice), (void**)&pDxgiDevice);
     IDXGIAdapter* pDxgiAdapter = nullptr; pDxgiDevice->GetParent(__uuidof(IDXGIAdapter), (void**)&pDxgiAdapter);
@@ -80,13 +83,13 @@ void ProcessoDeVideo() {
     
     IDXGIOutput* pDxgiOutput = nullptr; 
     hr = pDxgiAdapter->EnumOutputs(0, &pDxgiOutput);
-    if (FAILED(hr)) { std::cout << "[HOST ERRO] Falha EnumOutputs. Nenhum monitor na placa." << std::endl; return; }
+    if (FAILED(hr)) { std::cout << "[REMOTE] Falha EnumOutputs. Nenhum monitor na placa." << std::endl; return; }
     
     IDXGIOutput1* pDxgiOutput1 = nullptr; pDxgiOutput->QueryInterface(__uuidof(IDXGIOutput1), (void**)&pDxgiOutput1);
 
     IDXGIOutputDuplication* pDeskDupl = nullptr;
     hr = pDxgiOutput1->DuplicateOutput(pDevice, &pDeskDupl);
-    if (FAILED(hr)) { std::cout << "[HOST ERRO] Falha DuplicateOutput (Protegido por UAC ou Sem Sinal)." << std::endl; return; }
+    if (FAILED(hr)) { std::cout << "[REMOTE] Falha DuplicateOutput (Protegido por UAC ou Sem Sinal)." << std::endl; return; }
 
     D3D11_TEXTURE2D_DESC cacheDesc = {};
     cacheDesc.Width = width; cacheDesc.Height = height; cacheDesc.MipLevels = 1; cacheDesc.ArraySize = 1;
@@ -124,14 +127,31 @@ void ProcessoDeVideo() {
     ID3D11VideoProcessorOutputView* pOutputView = nullptr;
     pVideoDevice->CreateVideoProcessorOutputView(pTextureNV12, pVideoEnum, &outViewDesc, &pOutputView);
 
+    IMFTransform* pEncoder = nullptr;
+    CoCreateInstance(CLSID_H264Encoder, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&pEncoder));
+
+    // CORREÇÃO OBRIGATÓRIA: Enviar o D3D_MANAGER *ANTES* de configurar os Types.
     UINT resetToken = 0;
     IMFDXGIDeviceManager* pDxgiManager = nullptr;
     MFCreateDXGIDeviceManager(&resetToken, &pDxgiManager);
     pDxgiManager->ResetDevice(pDevice, resetToken);
-
-    IMFTransform* pEncoder = nullptr;
-    CoCreateInstance(CLSID_H264Encoder, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&pEncoder));
     pEncoder->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, (ULONG_PTR)pDxgiManager);
+
+    ICodecAPI* pCodecAPI = NULL;
+    if (SUCCEEDED(pEncoder->QueryInterface(IID_PPV_ARGS(&pCodecAPI)))) {
+        VARIANT var; VariantInit(&var);
+        
+        var.vt = VT_BOOL; var.boolVal = VARIANT_TRUE;
+        pCodecAPI->SetValue(&CODECAPI_AVEncCommonLowLatency, &var);
+        
+        var.vt = VT_UI4; var.ulVal = 0;
+        pCodecAPI->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &var);
+        
+        var.vt = VT_UI4; var.ulVal = eAVEncCommonRateControlMode_CBR;
+        pCodecAPI->SetValue(&CODECAPI_AVEncCommonRateControlMode, &var);
+        
+        pCodecAPI->Release();
+    }
 
     IMFMediaType* pOutType = NULL; MFCreateMediaType(&pOutType);
     pOutType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video); pOutType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
@@ -153,8 +173,16 @@ void ProcessoDeVideo() {
     if (SUCCEEDED(pEncoder->GetOutputCurrentType(0, &pCurrentOutType))) {
         UINT32 blobSize = 0; BYTE* pBlob = NULL;
         if (SUCCEEDED(pCurrentOutType->GetAllocatedBlob(MF_MT_MPEG_SEQUENCE_HEADER, &pBlob, &blobSize))) {
-            std::cout << "[HOST DEBUG] Cabecalhos Mestres H264 (SPS/PPS) Gerados e Enviados!" << std::endl;
-            webrtc_pipeline::SendVideoPacket(pBlob, blobSize);
+            // CORREÇÃO: Garante o Start Code Annex B (0x00000001) nos Headers
+            std::vector<uint8_t> headerData;
+            if (blobSize >= 4 && pBlob[0] == 0 && pBlob[1] == 0 && pBlob[2] == 0 && pBlob[3] == 1) {
+                headerData.insert(headerData.end(), pBlob, pBlob + blobSize);
+            } else {
+                headerData.push_back(0); headerData.push_back(0); headerData.push_back(0); headerData.push_back(1);
+                headerData.insert(headerData.end(), pBlob, pBlob + blobSize);
+            }
+            std::cout << "[REMOTE] Cabecalhos Mestres H264 (SPS/PPS) Gerados e Enviados! Tamanho Original: " << blobSize << " | Final: " << headerData.size() << " bytes." << std::endl;
+            webrtc_pipeline::SendVideoPacket(headerData.data(), headerData.size());
             CoTaskMemFree(pBlob);
         }
         pCurrentOutType->Release();
@@ -163,13 +191,15 @@ void ProcessoDeVideo() {
     MFT_OUTPUT_STREAM_INFO outInfo = { 0 };
     pEncoder->GetOutputStreamInfo(0, &outInfo);
     LONGLONG hnsSampleTime = 0;
-    int frameCounter = 0;
+    
+    int loopCounter = 0;
+    unsigned long long frameEnviadoId = 0;
 
+    // Loop Ininterrupto de Captura
     while (true) {
         if (!webrtc_conectado) { Sleep(50); continue; }
         
-        // CORREÇÃO CRÍTICA 2: Força um KeyFrame a cada 60 quadros (1 segundo) para auto-recuperar a rede UDP
-        if (frameCounter % 60 == 0) {
+        if (loopCounter % 60 == 0) {
             ICodecAPI* pForceAPI = NULL;
             if (SUCCEEDED(pEncoder->QueryInterface(IID_PPV_ARGS(&pForceAPI)))) {
                 VARIANT var; VariantInit(&var);
@@ -178,32 +208,52 @@ void ProcessoDeVideo() {
                 pForceAPI->Release();
             }
         }
-        frameCounter++;
+        loopCounter++;
 
         IDXGIResource* pDesktopResource = nullptr;
         DXGI_OUTDUPL_FRAME_INFO FrameInfo;
-        HRESULT hrCapture = pDeskDupl->AcquireNextFrame(16, &FrameInfo, &pDesktopResource);
+        HRESULT hrCapture = pDeskDupl ? pDeskDupl->AcquireNextFrame(16, &FrameInfo, &pDesktopResource) : DXGI_ERROR_ACCESS_LOST;
 
         if (SUCCEEDED(hrCapture)) {
             ID3D11Texture2D* pAcquired = nullptr;
             pDesktopResource->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&pAcquired);
             pContext->CopyResource(pCacheTextureBGRA, pAcquired);
             pAcquired->Release(); pDesktopResource->Release(); pDeskDupl->ReleaseFrame();
-        } else if (hrCapture != DXGI_ERROR_WAIT_TIMEOUT) {
-            break;
+            
+            std::cout << "[REMOTE] DXGI capturou frame com sucesso." << std::endl;
+        } 
+        else if (hrCapture == DXGI_ERROR_ACCESS_LOST) {
+            std::cout << "[REMOTE] Acesso a tela perdido (UAC ou resolucao). Tentando religar DXGI..." << std::endl;
+            if (pDeskDupl) { pDeskDupl->Release(); pDeskDupl = nullptr; }
+            
+            HRESULT hrRecover = pDxgiOutput1->DuplicateOutput(pDevice, &pDeskDupl);
+            if (FAILED(hrRecover)) { Sleep(200); } 
+            else { std::cout << "[REMOTE] DXGI recuperado com sucesso!" << std::endl; }
+            continue; 
+        }
+        else if (hrCapture != DXGI_ERROR_WAIT_TIMEOUT) {
+            std::cout << "[REMOTE] Falha DXGI (ignorado): 0x" << std::hex << hrCapture << std::dec << std::endl;
+            Sleep(16);
+            continue; 
         }
 
         D3D11_VIDEO_PROCESSOR_STREAM streamData = {};
         streamData.Enable = TRUE; streamData.pInputSurface = pInputView;
+        
         pVideoContext->VideoProcessorBlt(pVideoProcessor, pOutputView, 0, 1, &streamData);
 
+        // CORREÇÃO: Encapsulamento correto do DXGI Surface NV12 no IMFSample
         IMFSample* pSample = NULL; MFCreateSample(&pSample);
         IMFMediaBuffer* pDxgiBuffer = nullptr;
         MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), pTextureNV12, 0, FALSE, &pDxgiBuffer);
         pSample->AddBuffer(pDxgiBuffer);
         pSample->SetSampleTime(hnsSampleTime); pSample->SetSampleDuration(166666); hnsSampleTime += 166666;
 
-        pEncoder->ProcessInput(0, pSample, 0);
+        HRESULT hrIn = pEncoder->ProcessInput(0, pSample, 0);
+        if (FAILED(hrIn)) {
+            std::cout << "[REMOTE] Erro no ProcessInput do Encoder: 0x" << std::hex << hrIn << std::dec << std::endl;
+        }
+        
         pDxgiBuffer->Release(); pSample->Release();
 
         while (true) {
@@ -219,8 +269,12 @@ void ProcessoDeVideo() {
                 pOutBuffer->Release(); pOutSample->Release(); break;
             }
             else if (hrOut == MF_E_TRANSFORM_STREAM_CHANGE) {
+                std::cout << "[REMOTE] Transform Stream Change Detectado no Encoder." << std::endl;
                 IMFMediaType* pNewOutType = NULL;
-                if (SUCCEEDED(pEncoder->GetOutputAvailableType(0, 0, &pNewOutType))) { pEncoder->SetOutputType(0, pNewOutType, 0); pNewOutType->Release(); }
+                if (SUCCEEDED(pEncoder->GetOutputAvailableType(0, 0, &pNewOutType))) { 
+                    pEncoder->SetOutputType(0, pNewOutType, 0); 
+                    pNewOutType->Release(); 
+                }
                 pOutBuffer->Release(); pOutSample->Release(); continue;
             }
             else if (hrOut == S_OK) {
@@ -228,12 +282,17 @@ void ProcessoDeVideo() {
                 BYTE* pResData = NULL; DWORD resLen = 0;
                 pResB->Lock(&pResData, NULL, &resLen);
 
+                frameEnviadoId++;
+                std::cout << "[REMOTE] Encodado MFT H.264 Frame #" << frameEnviadoId << " | Tamanho: " << resLen << " bytes." << std::endl;
+                std::cout << "[REMOTE] Enviando Frame #" << frameEnviadoId << " pelo video_channel." << std::endl;
+                
                 webrtc_pipeline::SendVideoPacket(pResData, resLen);
 
                 pResB->Unlock(); pResB->Release();
                 pOutBuffer->Release(); pOutSample->Release();
             }
             else {
+                std::cout << "[REMOTE] Erro no ProcessOutput do Encoder: 0x" << std::hex << hrOut << std::dec << std::endl;
                 pOutBuffer->Release(); pOutSample->Release(); break;
             }
         }
@@ -243,14 +302,14 @@ void ProcessoDeVideo() {
 }
 
 int main() {
-    std::cout << ">>> REMOTE NOOB HOST (HW ENCODE EXTREMO) <<<" << std::endl;
+    std::cout << ">>> REMOTE NOOB HOST (TELEMETRIA ATIVA) <<<" << std::endl;
     webrtc_pipeline::Initialize(webrtc_pipeline::Role::HOST, "stun:stun.l.google.com:19302");
     
     webrtc_pipeline::SetOnSignalingMessage([](const std::string& msg) {
         if (webSocket.getReadyState() == ix::ReadyState::Open) webSocket.send(msg);
     });
     webrtc_pipeline::SetOnConnected([]() {
-        std::cout << ">>> [HOST] WebRTC Conectado com Sucesso! <<<" << std::endl;
+        std::cout << ">>> [REMOTE] WebRTC Conectado com Sucesso! <<<" << std::endl;
         webrtc_conectado = true;
     });
 
@@ -277,7 +336,6 @@ int main() {
     });
 
     ix::initNetSystem();
-    // Coloque o IP da sua infraestrutura aqui
     webSocket.setUrl("ws://192.168.20.110:9314");
     
     webSocket.setOnMessageCallback([](const ix::WebSocketMessagePtr& msg) {
