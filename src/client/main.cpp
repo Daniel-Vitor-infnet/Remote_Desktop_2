@@ -95,27 +95,32 @@ void ProcessoDeVideo() {
     ID3D11Texture2D* pStagingTexture = nullptr;
     pDevice->CreateTexture2D(&stagingDesc, nullptr, &pStagingTexture);
 
-    // --- BUSCA FLEXIVEL DO ENCODER ---
-    const AVCodec* codec = avcodec_find_encoder(AV_CODEC_ID_H264);
+    // --- BUSCA INVERTIDA E PRIORITÁRIA DO ENCODER ---
+    const AVCodec* codec = nullptr;
+    const char* encoder_names[] = { "libx264", "h264_nvenc", "h264_mf", "h264_amf", "h264_qsv" };
     
+    std::cout << "[REMOTE] Analisando encoders H.264 compativeis com YUV420P..." << std::endl;
+    for (const char* name : encoder_names) {
+        codec = avcodec_find_encoder_by_name(name);
+        if (codec) {
+            std::cout << "[REMOTE] Encoder prioritario encontrado e selecionado: " << name << std::endl;
+            break;
+        }
+    }
+
+    // Fallback genérico apenas se a lista inteira falhar
     if (!codec) {
-        std::cout << "[REMOTE] AV_CODEC_ID_H264 nativo nao encontrado. Buscando encoders alternativos em fila..." << std::endl;
-        const char* encoder_names[] = { "h264_mf", "h264_nvenc", "h264_amf", "h264_qsv" };
-        
-        for (const char* name : encoder_names) {
-            codec = avcodec_find_encoder_by_name(name);
-            if (codec) {
-                break;
-            }
+        std::cout << "[REMOTE] Encoders preferenciais nao encontrados. Buscando padrao do sistema..." << std::endl;
+        codec = avcodec_find_encoder(AV_CODEC_ID_H264);
+        if (codec) {
+            std::cout << "[REMOTE] Encoder padrao selecionado: " << codec->name << std::endl;
         }
     }
 
     if (!codec) { 
-        std::cout << "[REMOTE ERRO] Nenhum codec compativel encontrado na fila." << std::endl; 
+        std::cout << "[REMOTE ERRO] Nenhum codec H.264 encontrado." << std::endl; 
         return; 
     }
-
-    std::cout << "[REMOTE] Encoder H.264 Selecionado: " << codec->name << std::endl;
 
     AVCodecContext* c = avcodec_alloc_context3(codec);
     c->width = width;
@@ -129,7 +134,8 @@ void ProcessoDeVideo() {
     av_opt_set(c->priv_data, "tune", "zerolatency", 0);
 
     if (avcodec_open2(c, codec, NULL) < 0) {
-        std::cout << "[REMOTE ERRO] Nao foi possivel abrir o codec." << std::endl; return;
+        std::cout << "[REMOTE ERRO] Nao foi possivel abrir o codec " << codec->name << ". O formato de pixel YUV420P pode ser incompativel com ele." << std::endl; 
+        return;
     }
 
     AVFrame* frame = av_frame_alloc();
