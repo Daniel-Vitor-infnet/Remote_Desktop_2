@@ -8,6 +8,7 @@
 #include <string>
 #include <thread>
 #include <algorithm>
+#include <mutex>
 
 #include <d3d11.h>
 #include <dxgi1_2.h>
@@ -35,10 +36,9 @@ ID3D11VideoDevice* g_pVideoDevice = nullptr;
 ID3D11VideoContext* g_pVideoContext = nullptr;
 ID3D11VideoProcessorEnumerator* g_pVideoEnum = nullptr;
 ID3D11VideoProcessor* g_pVideoProcessor = nullptr;
-ID3D11VideoProcessorOutputView* g_pOutputView = nullptr;
 ID3D11VideoProcessorInputView* g_pInputView = nullptr;
 
-ID3D11Texture2D* g_pDynamicTex = nullptr;
+ID3D11Texture2D* g_pStagingTex = nullptr;
 ID3D11Texture2D* g_pDefaultTex = nullptr;
 
 UINT g_videoWidth = 0;
@@ -51,6 +51,7 @@ SwsContext* g_pSwsCtx = nullptr;
 
 ix::WebSocket webSocket;
 std::string target_pc_id;
+std::mutex g_d3d11Mutex;
 
 void EnviarComandoMouseWebRTC(int x, int y, int screen_width, int screen_height) {
     if (screen_width <= 0 || screen_height <= 0) return;
@@ -78,6 +79,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             webrtc_pipeline::SendDataMessage(payload.dump());
             return 0;
         }
+        case WM_ERASEBKGND:
+            return 1; 
         case WM_DESTROY:
             PostQuitMessage(0);
             return 0;
@@ -112,8 +115,23 @@ bool InicializarHardware(HWND hwnd) {
     hr = pDxgiFactory->CreateSwapChainForHwnd(g_pDevice, hwnd, &swapDesc, nullptr, nullptr, &g_pSwapChain);
     pDxgiFactory->Release(); pDxgiAdapter->Release(); pDxgiDevice->Release();
 
+    ID3D11Texture2D* pBackBuffer = nullptr;
+    if (SUCCEEDED(g_pSwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&pBackBuffer))) {
+        ID3D11RenderTargetView* pRTV = nullptr;
+        if (SUCCEEDED(g_pDevice->CreateRenderTargetView(pBackBuffer, nullptr, &pRTV))) {
+            float clearColor[4] = { 0.1f, 0.1f, 0.1f, 1.0f }; 
+            g_pContext->ClearRenderTargetView(pRTV, clearColor);
+            pRTV->Release();
+        }
+        pBackBuffer->Release();
+        g_pSwapChain->Present(1, 0);
+    }
+
     const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_H264);
     g_pCodecCtx = avcodec_alloc_context3(codec);
+    g_pCodecCtx->thread_count = 4;
+    g_pCodecCtx->flags |= AV_CODEC_FLAG_LOW_DELAY;
+    
     avcodec_open2(g_pCodecCtx, codec, NULL);
     g_pFrame = av_frame_alloc();
     g_pPacket = av_packet_alloc();
@@ -124,49 +142,50 @@ bool InicializarHardware(HWND hwnd) {
 void OnVideoPacket(const uint8_t* data, size_t size) {
     if (!g_pCodecCtx || !g_pSwapChain || !g_pContext) return;
 
-    static unsigned long long receivedPacketCount = 0;
-    receivedPacketCount++;
-    std::cout << "[ADMIN] Pacote WebRTC recebido #" << receivedPacketCount << " | Tamanho: " << size << " bytes." << std::endl;
-
     g_pPacket->data = (uint8_t*)data;
     g_pPacket->size = (int)size;
 
     if (avcodec_send_packet(g_pCodecCtx, g_pPacket) == 0) {
         while (avcodec_receive_frame(g_pCodecCtx, g_pFrame) == 0) {
             
+            std::lock_guard<std::mutex> lock(g_d3d11Mutex);
+
             if (g_videoWidth != (UINT)g_pFrame->width || g_videoHeight != (UINT)g_pFrame->height) {
                 g_videoWidth = g_pFrame->width;
                 g_videoHeight = g_pFrame->height;
-                std::cout << "[ADMIN] Resolucao H.264 decodificada fixada em: " << g_videoWidth << "x" << g_videoHeight << std::endl;
+                std::cout << "[ADMIN] Resolucao H.264 decodificada: " << g_videoWidth << "x" << g_videoHeight << std::endl;
 
                 if (g_pSwsCtx) { sws_freeContext(g_pSwsCtx); g_pSwsCtx = nullptr; }
-                if (g_pDynamicTex) { g_pDynamicTex->Release(); g_pDynamicTex = nullptr; }
+                if (g_pStagingTex) { g_pStagingTex->Release(); g_pStagingTex = nullptr; }
                 if (g_pDefaultTex) { g_pDefaultTex->Release(); g_pDefaultTex = nullptr; }
                 if (g_pInputView) { g_pInputView->Release(); g_pInputView = nullptr; }
-                if (g_pOutputView) { g_pOutputView->Release(); g_pOutputView = nullptr; }
                 if (g_pVideoProcessor) { g_pVideoProcessor->Release(); g_pVideoProcessor = nullptr; }
                 if (g_pVideoEnum) { g_pVideoEnum->Release(); g_pVideoEnum = nullptr; }
 
                 g_pSwsCtx = sws_getContext(g_videoWidth, g_videoHeight, AV_PIX_FMT_YUV420P,
-                                           g_videoWidth, g_videoHeight, AV_PIX_FMT_BGRA,
+                                           g_videoWidth, g_videoHeight, AV_PIX_FMT_NV12,
                                            SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
 
-                D3D11_TEXTURE2D_DESC dynDesc = {};
-                dynDesc.Width = g_videoWidth; dynDesc.Height = g_videoHeight;
-                dynDesc.MipLevels = 1; dynDesc.ArraySize = 1;
-                dynDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM; dynDesc.SampleDesc.Count = 1;
-                dynDesc.Usage = D3D11_USAGE_DYNAMIC; dynDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-                dynDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-                g_pDevice->CreateTexture2D(&dynDesc, nullptr, &g_pDynamicTex);
+                // Correção D3D11: Uso de Textura STAGING para garantir compatibilidade com NV12 na CPU
+                D3D11_TEXTURE2D_DESC stagingDesc = {};
+                stagingDesc.Width = g_videoWidth; stagingDesc.Height = g_videoHeight;
+                stagingDesc.MipLevels = 1; stagingDesc.ArraySize = 1;
+                stagingDesc.Format = DXGI_FORMAT_NV12; stagingDesc.SampleDesc.Count = 1;
+                stagingDesc.Usage = D3D11_USAGE_STAGING; 
+                stagingDesc.BindFlags = 0; // Staging não pode ter BindFlags
+                stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+                
+                HRESULT hrTex = g_pDevice->CreateTexture2D(&stagingDesc, nullptr, &g_pStagingTex);
+                if (FAILED(hrTex)) std::cout << "[ADMIN ERRO] Falha ao criar Textura STAGING NV12! HR: 0x" << std::hex << hrTex << std::dec << std::endl;
 
-                D3D11_TEXTURE2D_DESC defDesc = dynDesc;
-                defDesc.Usage = D3D11_USAGE_DEFAULT; defDesc.CPUAccessFlags = 0;
-                defDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-                g_pDevice->CreateTexture2D(&defDesc, nullptr, &g_pDefaultTex);
-
-                D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inDesc = {};
-                inDesc.FourCC = 0; inDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-                g_pVideoDevice->CreateVideoProcessorInputView(g_pDefaultTex, g_pVideoEnum, &inDesc, &g_pInputView);
+                // A Textura Default reside apenas na GPU e recebe a cópia da Staging
+                D3D11_TEXTURE2D_DESC defDesc = stagingDesc;
+                defDesc.Usage = D3D11_USAGE_DEFAULT; 
+                defDesc.CPUAccessFlags = 0;
+                defDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_DECODER;
+                
+                hrTex = g_pDevice->CreateTexture2D(&defDesc, nullptr, &g_pDefaultTex);
+                if (FAILED(hrTex)) std::cout << "[ADMIN ERRO] Falha ao criar Textura DEFAULT NV12! HR: 0x" << std::hex << hrTex << std::dec << std::endl;
 
                 ID3D11Texture2D* pBackBuffer = nullptr;
                 g_pSwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&pBackBuffer);
@@ -181,60 +200,79 @@ void OnVideoPacket(const uint8_t* data, size_t size) {
                 g_pVideoDevice->CreateVideoProcessorEnumerator(&vpDesc, &g_pVideoEnum);
                 g_pVideoDevice->CreateVideoProcessor(g_pVideoEnum, 0, &g_pVideoProcessor);
 
-                D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outDesc = {};
-                outDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
-                g_pVideoDevice->CreateVideoProcessorOutputView(pBackBuffer, g_pVideoEnum, &outDesc, &g_pOutputView);
+                D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inDesc = {};
+                inDesc.FourCC = 0; inDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+                inDesc.Texture2D.MipSlice = 0; inDesc.Texture2D.ArraySlice = 0;
+                
+                HRESULT hrView = g_pVideoDevice->CreateVideoProcessorInputView(g_pDefaultTex, g_pVideoEnum, &inDesc, &g_pInputView);
+                if (FAILED(hrView)) std::cout << "[ADMIN ERRO] Falha ao criar InputView! HR: 0x" << std::hex << hrView << std::dec << std::endl;
+                
                 pBackBuffer->Release();
+                std::cout << "[ADMIN] Pipeline DirectX 11 reconstruida e blindada com Staging/Default!" << std::endl;
+            }
+
+            if (!g_pInputView || !g_pStagingTex || !g_pDefaultTex) {
+                continue;
             }
 
             D3D11_MAPPED_SUBRESOURCE mapped;
-            if (SUCCEEDED(g_pContext->Map(g_pDynamicTex, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-                uint8_t* dest[4] = { (uint8_t*)mapped.pData, nullptr, nullptr, nullptr };
-                int dest_linesize[4] = { (int)mapped.RowPitch, 0, 0, 0 };
+            if (SUCCEEDED(g_pContext->Map(g_pStagingTex, 0, D3D11_MAP_WRITE, 0, &mapped))) {
+                uint8_t* dest[4] = { (uint8_t*)mapped.pData, (uint8_t*)mapped.pData + (g_videoHeight * mapped.RowPitch), nullptr, nullptr };
+                int dest_linesize[4] = { (int)mapped.RowPitch, (int)mapped.RowPitch, 0, 0 };
                 sws_scale(g_pSwsCtx, g_pFrame->data, g_pFrame->linesize, 0, g_pFrame->height, dest, dest_linesize);
-                g_pContext->Unmap(g_pDynamicTex, 0);
+                g_pContext->Unmap(g_pStagingTex, 0);
             }
             
-            g_pContext->CopyResource(g_pDefaultTex, g_pDynamicTex);
+            g_pContext->CopyResource(g_pDefaultTex, g_pStagingTex);
 
             ID3D11Texture2D* pBackBuffer = nullptr;
-            g_pSwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&pBackBuffer);
-            D3D11_TEXTURE2D_DESC bbDesc; pBackBuffer->GetDesc(&bbDesc);
+            if (SUCCEEDED(g_pSwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&pBackBuffer))) {
+                D3D11_TEXTURE2D_DESC bbDesc; pBackBuffer->GetDesc(&bbDesc);
 
-            int winW = bbDesc.Width; int winH = bbDesc.Height;
-            if(g_videoHeight == 0) g_videoHeight = 1;
-            if(winH == 0) winH = 1;
+                int winW = bbDesc.Width; int winH = bbDesc.Height;
+                if(g_videoHeight == 0) g_videoHeight = 1;
+                if(winH == 0) winH = 1;
 
-            float srcAspect = (float)g_videoWidth / (float)g_videoHeight;
-            float winAspect = (float)winW / (float)winH;
-            int destW = winW, destH = winH;
-            int destX = 0, destY = 0;
-            
-            if (srcAspect > winAspect) {
-                destH = (int)(winW / srcAspect); destY = (winH - destH) / 2;
-            } else {
-                destW = (int)(winH * srcAspect); destX = (winW - destW) / 2;
+                float srcAspect = (float)g_videoWidth / (float)g_videoHeight;
+                float winAspect = (float)winW / (float)winH;
+                int destW = winW, destH = winH;
+                int destX = 0, destY = 0;
+                
+                if (srcAspect > winAspect) {
+                    destH = (int)(winW / srcAspect); destY = (winH - destH) / 2;
+                } else {
+                    destW = (int)(winH * srcAspect); destX = (winW - destW) / 2;
+                }
+                RECT targetRect = { destX, destY, destX + destW, destY + destH };
+
+                g_pVideoContext->VideoProcessorSetStreamDestRect(g_pVideoProcessor, 0, TRUE, &targetRect);
+
+                ID3D11RenderTargetView* pRTV = nullptr;
+                if (SUCCEEDED(g_pDevice->CreateRenderTargetView(pBackBuffer, nullptr, &pRTV))) {
+                    float clearColor[4] = { 0.0f, 0.0f, 0.0f, 1.0f }; // Fundo preto letterbox
+                    g_pContext->ClearRenderTargetView(pRTV, clearColor);
+                    pRTV->Release();
+                }
+
+                ID3D11VideoProcessorOutputView* pOutputView = nullptr;
+                D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outDesc = {};
+                outDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+                outDesc.Texture2D.MipSlice = 0;
+                
+                if (SUCCEEDED(g_pVideoDevice->CreateVideoProcessorOutputView(pBackBuffer, g_pVideoEnum, &outDesc, &pOutputView))) {
+                    D3D11_VIDEO_PROCESSOR_STREAM streamData = {};
+                    streamData.Enable = TRUE;
+                    streamData.pInputSurface = g_pInputView;
+
+                    HRESULT hrBlt = g_pVideoContext->VideoProcessorBlt(g_pVideoProcessor, pOutputView, 0, 1, &streamData);
+                    if (FAILED(hrBlt)) std::cout << "[ADMIN ERRO] VideoProcessorBlt falhou! HR: 0x" << std::hex << hrBlt << std::dec << std::endl;
+                    
+                    pOutputView->Release();
+                }
+
+                pBackBuffer->Release();
+                g_pSwapChain->Present(0, 0); 
             }
-            RECT targetRect = { destX, destY, destX + destW, destY + destH };
-
-            g_pVideoContext->VideoProcessorSetStreamDestRect(g_pVideoProcessor, 0, TRUE, &targetRect);
-
-            ID3D11RenderTargetView* pRTV = nullptr;
-            if (SUCCEEDED(g_pDevice->CreateRenderTargetView(pBackBuffer, nullptr, &pRTV))) {
-                float clearColor[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
-                g_pContext->ClearRenderTargetView(pRTV, clearColor);
-                pRTV->Release();
-            }
-
-            D3D11_VIDEO_PROCESSOR_STREAM streamData = {};
-            streamData.Enable = TRUE;
-            streamData.pInputSurface = g_pInputView;
-
-            g_pVideoContext->VideoProcessorBlt(g_pVideoProcessor, g_pOutputView, 0, 1, &streamData);
-            pBackBuffer->Release();
-
-            g_pSwapChain->Present(0, 0); 
-            std::cout << "[ADMIN] Frame processado e espelhado com V-Sync via D3D11 Video Processor." << std::endl;
         }
     }
 }
@@ -307,12 +345,11 @@ int main() {
         }
     }
 
-    if (g_pOutputView) g_pOutputView->Release();
     if (g_pInputView) g_pInputView->Release();
     if (g_pVideoProcessor) g_pVideoProcessor->Release();
     if (g_pVideoEnum) g_pVideoEnum->Release();
     if (g_pVideoContext) g_pVideoContext->Release();
-    if (g_pDynamicTex) g_pDynamicTex->Release();
+    if (g_pStagingTex) g_pStagingTex->Release();
     if (g_pDefaultTex) g_pDefaultTex->Release();
     if (g_pVideoDevice) g_pVideoDevice->Release();
     
