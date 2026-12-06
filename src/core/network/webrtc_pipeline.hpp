@@ -1,4 +1,6 @@
 #pragma once
+#include <cstdint>
+#include <cstddef>
 #include <string>
 #include <vector>
 #include <functional>
@@ -12,6 +14,11 @@ namespace webrtc_pipeline {
     void SetOnDataReceived(std::function<void(const std::string& json_data)> callback);
     void SetOnSignalingMessage(std::function<void(const std::string& json_msg)> callback);
     void SetOnConnected(std::function<void()> callback);
+    void SetOnDisconnected(std::function<void()> callback);
+    void SetOnVideoChannelOpen(std::function<void()> callback);
+
+    bool IsVideoChannelOpen();
+    size_t GetVideoBufferedAmount();
 
     void SendVideoPacket(const uint8_t* data, size_t size);
     void SendDataMessage(const std::string& json_data);
