@@ -7,7 +7,18 @@
       "inheritEnvironments": [ "msvc_x64_x64" ],
       "buildRoot": "${projectDir}\\out\\build\\${name}",
       "installRoot": "${projectDir}\\out\\install\\${name}",
-      "cmakeCommandArgs": "-DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DOPENSSL_ROOT_DIR=\"C:/Program Files/OpenSSL-Win64\"",
+      "cmakeCommandArgs": "-DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DREMOTE_NOOB_STATIC_STANDALONE=OFF -DCMAKE_TOOLCHAIN_FILE=\"C:/vcpkg/scripts/buildsystems/vcpkg.cmake\" -DOPENSSL_ROOT_DIR=\"C:/Program Files/OpenSSL-Win64\"",
+      "buildCommandArgs": "",
+      "ctestCommandArgs": ""
+    },
+    {
+      "name": "x64-Release-Static",
+      "generator": "Ninja",
+      "configurationType": "Release",
+      "inheritEnvironments": [ "msvc_x64_x64" ],
+      "buildRoot": "${projectDir}\\out\\build\\${name}",
+      "installRoot": "${projectDir}\\out\\install\\${name}",
+      "cmakeCommandArgs": "-DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DREMOTE_NOOB_STATIC_STANDALONE=ON -DOPENSSL_ROOT_DIR=\"C:/Program Files/OpenSSL-Win64\" -DOPENSSL_USE_STATIC_LIBS=ON -DOPENSSL_MSVC_STATIC_RT=ON",
       "buildCommandArgs": "",
       "ctestCommandArgs": ""
     }
