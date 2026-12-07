@@ -4,6 +4,7 @@
 #endif
 #include <windows.h>
 #include <windowsx.h>
+#include <shellapi.h>
 #include <dwmapi.h>
 #include <mmsystem.h>
 #include <iostream>
@@ -24,6 +25,7 @@
 
 #include <d3d11.h>
 #include <dxgi1_2.h>
+#include <dxgi1_5.h>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -137,18 +139,21 @@ namespace {
     UINT g_texW = 0, g_texH = 0, g_texCW = 0, g_texCH = 0;
     UINT g_winW = 1380, g_winH = 840;
     bool g_resize_pending = false;
+    bool g_allow_tearing = false;
     UINT g_pendingW = 1380, g_pendingH = 840;
 
     ImFont* g_fontRegular = nullptr;
     ImFont* g_fontTitle = nullptr;
     ImFont* g_fontSmall = nullptr;
 
-    // Controles visuais e de teclado
+    // Controles visuais, de teclado e Modo Game
     bool g_scale_1to1 = false;          // F9
     bool g_sharpen_enabled = true;      // F10
     bool g_bicubic_enabled = true;
     bool g_isFullscreen = false;        // F11
     bool g_capture_sys_keys = true;     // Captura Alt+Tab, Win, Ctrl+Esc, Alt+F4, PrintScreen!
+    bool g_game_mouse_mode = false;     // F8: Raw Input relativo + ClipCursor + oculta cursor local (jogos 3D!)
+    bool g_hide_local_cursor = false;   // Oculta cursor local do Windows mesmo fora do modo relativo
     bool g_mouse_over_video = false;
     WINDOWPLACEMENT g_prevPlacement = { sizeof(g_prevPlacement) };
     RECT g_targetRect = { 0, 46, 1380, 840 };
@@ -408,7 +413,36 @@ void ConectarAoHost(const std::string& pin, const std::string& display_name = ""
     g_webSocket.send(json({ {"type", "connect"}, {"target_id", pin} }).dump());
 }
 
+void AtivarModoMouseGame(HWND hwnd, bool enable) {
+    if (g_game_mouse_mode == enable) return;
+    g_game_mouse_mode = enable;
+
+    RAWINPUTDEVICE rid = {};
+    rid.usUsagePage = 0x01; // Generic Desktop Controls
+    rid.usUsage = 0x02;     // Mouse
+    if (enable && hwnd) {
+        rid.dwFlags = 0;
+        rid.hwndTarget = hwnd;
+        RegisterRawInputDevices(&rid, 1, sizeof(rid));
+
+        POINT tl = { g_targetRect.left, g_targetRect.top };
+        POINT br = { g_targetRect.right, g_targetRect.bottom };
+        ClientToScreen(hwnd, &tl);
+        ClientToScreen(hwnd, &br);
+        RECT clip = { tl.x + 2, tl.y + 2, std::max(tl.x + 10, br.x - 2), std::max(tl.y + 10, br.y - 2) };
+        ClipCursor(&clip);
+        SetCursor(NULL);
+        g_file_mgr.AddToast("Mouse Game ATIVO (Raw 3D sem cursor duplo). Aperte F8 ou Pause para soltar!", false, true);
+    } else {
+        rid.dwFlags = RIDEV_REMOVE;
+        rid.hwndTarget = nullptr;
+        RegisterRawInputDevices(&rid, 1, sizeof(rid));
+        ClipCursor(nullptr);
+    }
+}
+
 void DesconectarSessaoAtual(const std::string& reason = "") {
+    AtivarModoMouseGame(g_hWnd, false);
     if (g_webSocket.getReadyState() == ix::ReadyState::Open && g_app_state != AppState::DASHBOARD) {
         webrtc_pipeline::SendDataMessage(json({ {"action", "release_all_keys"} }).dump());
         g_webSocket.send(json({ {"type", "disconnect"} }).dump());
@@ -493,6 +527,7 @@ void EnviarCliqueMouseWebRTC(const char* action, const char* button, int x, int 
 }
 
 ImGuiMouseCursor MapearFormaCursorImGui(const std::string& shape) {
+    if (shape == "hidden")   return ImGuiMouseCursor_None;
     if (shape == "ibeam")    return ImGuiMouseCursor_TextInput;
     if (shape == "hand")     return ImGuiMouseCursor_Hand;
     if (shape == "sizewe")   return ImGuiMouseCursor_ResizeEW;
@@ -506,7 +541,7 @@ ImGuiMouseCursor MapearFormaCursorImGui(const std::string& shape) {
 
 // Low-Level Keyboard Hook: captura Alt+Tab, Win, Ctrl+Esc, Alt+F4, PrintScreen, Ctrl+C/V e tudo pro PC remoto!
 LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
-    if (nCode == HC_ACTION && g_capture_sys_keys && g_app_state == AppState::CONNECTED &&
+    if (nCode == HC_ACTION && g_app_state == AppState::CONNECTED &&
         g_hWnd && GetForegroundWindow() == g_hWnd) {
         bool imgui_typing = (ImGui::GetCurrentContext() && ImGui::GetIO().WantTextInput);
         if (!imgui_typing && !g_file_mgr.visible) {
@@ -516,20 +551,33 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
             if (down || up) {
                 int vk = static_cast<int>(kb->vkCode);
 
-                // Teclas reservadas de controle local do Admin
-                if (vk == VK_F9 || vk == VK_F10 || vk == VK_F11) {
-                    return CallNextHookEx(g_kbdHook, nCode, wParam, lParam);
+                // F8 alterna Mouse Game (Raw Input 3D) mesmo com hook ativo
+                if (vk == VK_F8 && down) {
+                    PostMessage(g_hWnd, WM_APP + 2, 0, 0);
+                    return 1;
                 }
+                if (vk == VK_F8 && up) return 1;
+
                 if (vk == VK_PAUSE && down) {
-                    g_capture_sys_keys = false;
-                    webrtc_pipeline::SendDataMessage(json({ {"action", "release_all_keys"} }).dump());
-                    g_file_mgr.AddToast("Captura de teclas do sistema DESATIVADA (tecla Pause).");
+                    if (g_game_mouse_mode) {
+                        PostMessage(g_hWnd, WM_APP + 3, 0, 0);
+                        g_file_mgr.AddToast("Mouse Game liberado (tecla Pause).");
+                    } else if (g_capture_sys_keys) {
+                        g_capture_sys_keys = false;
+                        webrtc_pipeline::SendDataMessage(json({ {"action", "release_all_keys"} }).dump());
+                        g_file_mgr.AddToast("Captura de teclas do sistema DESATIVADA (tecla Pause).");
+                    }
                     return 1;
                 }
 
-                bool extended = (kb->flags & LLKHF_EXTENDED) != 0;
-                EnviarTeclaRemota(vk, static_cast<int>(kb->scanCode), extended, down);
-                return 1; // Bloqueia no Windows local -> vai 100% para o PC remoto!
+                if (g_capture_sys_keys) {
+                    if (vk == VK_F9 || vk == VK_F10 || vk == VK_F11) {
+                        return CallNextHookEx(g_kbdHook, nCode, wParam, lParam);
+                    }
+                    bool extended = (kb->flags & LLKHF_EXTENDED) != 0;
+                    EnviarTeclaRemota(vk, static_cast<int>(kb->scanCode), extended, down);
+                    return 1; // Bloqueia no Windows local -> vai 100% para o PC remoto!
+                }
             }
         }
     }
@@ -619,6 +667,15 @@ bool InicializarD3D11(HWND hwnd) {
 
     IDXGIFactory2* pFactory2 = nullptr;
     if (SUCCEEDED(pDxgiAdapter->GetParent(__uuidof(IDXGIFactory2), (void**)&pFactory2)) && pFactory2) {
+        IDXGIFactory5* pFactory5 = nullptr;
+        if (SUCCEEDED(pFactory2->QueryInterface(__uuidof(IDXGIFactory5), (void**)&pFactory5)) && pFactory5) {
+            BOOL allowTearing = FALSE;
+            if (SUCCEEDED(pFactory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allowTearing, sizeof(allowTearing)))) {
+                g_allow_tearing = (allowTearing == TRUE);
+            }
+            pFactory5->Release();
+        }
+
         DXGI_SWAP_CHAIN_DESC1 sd1 = {};
         sd1.Width = width; sd1.Height = height;
         sd1.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -626,10 +683,13 @@ bool InicializarD3D11(HWND hwnd) {
         sd1.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
         sd1.BufferCount = 2;
         sd1.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        sd1.Flags = g_allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
 
         IDXGISwapChain1* sc1 = nullptr;
         hr = pFactory2->CreateSwapChainForHwnd(g_pDevice, hwnd, &sd1, nullptr, nullptr, &sc1);
         if (FAILED(hr)) {
+            g_allow_tearing = false;
+            sd1.Flags = 0;
             sd1.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
             hr = pFactory2->CreateSwapChainForHwnd(g_pDevice, hwnd, &sd1, nullptr, nullptr, &sc1);
         }
@@ -725,7 +785,9 @@ void DecodeThreadLoop() {
 
     auto abrir_decoder = [&]() -> AVCodecContext* {
         AVCodecContext* ctx = avcodec_alloc_context3(codec);
-        ctx->thread_count = 1;
+        // FF_THREAD_SLICE com 4 threads: decodifica os 4 slices do Host em paralelo com 0 frames de latencia extra!
+        ctx->thread_count = std::min(4, std::max(2, static_cast<int>(std::thread::hardware_concurrency())));
+        ctx->thread_type = FF_THREAD_SLICE;
         ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
         ctx->flags2 |= AV_CODEC_FLAG2_FAST;
         if (avcodec_open2(ctx, codec, nullptr) < 0) {
@@ -743,6 +805,9 @@ void DecodeThreadLoop() {
     AVPacket* pkt = av_packet_alloc();
     SwsContext* sws = nullptr;
     int sws_w = 0, sws_h = 0, sws_fmt = AV_PIX_FMT_NONE;
+
+    // Buffers reutilizaveis (zero malloc/free de 3 MB por frame!)
+    std::vector<uint8_t> yBuf, uBuf, vBuf;
 
     uint64_t frame_seq = 0;
     bool got_first_keyframe = false;
@@ -837,15 +902,26 @@ void DecodeThreadLoop() {
             UINT cW = is444 ? fW : std::max<UINT>(1, (fW + 1) / 2);
             UINT cH = is444 ? fH : std::max<UINT>(1, (fH + 1) / 2);
 
-            std::vector<uint8_t> yBuf(static_cast<size_t>(fW) * fH);
-            std::vector<uint8_t> uBuf(static_cast<size_t>(cW) * cH);
-            std::vector<uint8_t> vBuf(static_cast<size_t>(cW) * cH);
+            const size_t yBytes = static_cast<size_t>(fW) * fH;
+            const size_t cBytes = static_cast<size_t>(cW) * cH;
+            if (yBuf.size() != yBytes) yBuf.resize(yBytes);
+            if (uBuf.size() != cBytes) uBuf.resize(cBytes);
+            if (vBuf.size() != cBytes) vBuf.resize(cBytes);
 
-            for (UINT y = 0; y < fH; ++y)
-                std::memcpy(yBuf.data() + static_cast<size_t>(y) * fW, srcF->data[0] + y * srcF->linesize[0], fW);
-            for (UINT y = 0; y < cH; ++y) {
-                std::memcpy(uBuf.data() + static_cast<size_t>(y) * cW, srcF->data[1] + y * srcF->linesize[1], cW);
-                std::memcpy(vBuf.data() + static_cast<size_t>(y) * cW, srcF->data[2] + y * srcF->linesize[2], cW);
+            if (srcF->linesize[0] == static_cast<int>(fW)) {
+                std::memcpy(yBuf.data(), srcF->data[0], yBytes);
+            } else {
+                for (UINT y = 0; y < fH; ++y)
+                    std::memcpy(yBuf.data() + static_cast<size_t>(y) * fW, srcF->data[0] + y * srcF->linesize[0], fW);
+            }
+            if (srcF->linesize[1] == static_cast<int>(cW) && srcF->linesize[2] == static_cast<int>(cW)) {
+                std::memcpy(uBuf.data(), srcF->data[1], cBytes);
+                std::memcpy(vBuf.data(), srcF->data[2], cBytes);
+            } else {
+                for (UINT y = 0; y < cH; ++y) {
+                    std::memcpy(uBuf.data() + static_cast<size_t>(y) * cW, srcF->data[1] + y * srcF->linesize[1], cW);
+                    std::memcpy(vBuf.data() + static_cast<size_t>(y) * cW, srcF->data[2] + y * srcF->linesize[2], cW);
+                }
             }
 
             {
@@ -995,7 +1071,7 @@ void DesenharDashboardModernoImGui() {
         if (g_fontTitle) ImGui::PopFont();
         ImGui::SetCursorPos(ImVec2(62, 38));
         if (g_fontSmall) ImGui::PushFont(g_fontSmall);
-        ImGui::TextColored(ImVec4(0.35f, 0.72f, 1.0f, 1.0f), "PRO ENGINE v4 | 60 FPS");
+        ImGui::TextColored(ImVec4(0.35f, 0.72f, 1.0f, 1.0f), "PRO ENGINE v5 | 60 FPS");
         if (g_fontSmall) ImGui::PopFont();
     }
 
@@ -1385,10 +1461,22 @@ void DesenharBarraSessaoImGui(float& out_toolbar_h) {
         ImGui::SetTooltip("Quando ON, envia Alt+Tab, tecla Win, Ctrl+Esc, Alt+F4 e PrintScreen para o PC remoto.\n(Aperte Pause para soltar rapidamente)");
     }
 
+    // Botao Mouse Game (Raw Input relativo 3D + oculta cursor duplo do Windows)
+    ImGui::SameLine();
+    ImGui::PushStyleColor(ImGuiCol_Button, g_game_mouse_mode
+        ? ImVec4(0.86f, 0.42f, 0.10f, 1.0f) : ImVec4(0.145f, 0.168f, 0.228f, 1.0f));
+    if (ImGui::Button(g_game_mouse_mode ? "GameMouse:ON" : "GameMouse", ImVec2(104, 32))) {
+        AtivarModoMouseGame(g_hWnd, !g_game_mouse_mode);
+    }
+    ImGui::PopStyleColor();
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Modo Mouse 3D para Jogos (Raw Input relativo sem borda e sem cursor duplo).\nAtalho rapido: F8 (Pause solta o mouse)");
+    }
+
     // Menu de Atalhos especiais (Ctrl+Alt+Del, TaskMgr, Win+R, Win+D...)
     ImGui::SameLine();
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.145f, 0.168f, 0.228f, 1.0f));
-    if (ImGui::Button("Atalhos", ImVec2(72, 32))) ImGui::OpenPopup("AtalhosPopup");
+    if (ImGui::Button("Atalhos", ImVec2(68, 32))) ImGui::OpenPopup("AtalhosPopup");
     if (ImGui::BeginPopup("AtalhosPopup")) {
         if (ImGui::MenuItem("Enviar Ctrl + Alt + Del")) {
             webrtc_pipeline::SendDataMessage(json({ {"action", "send_cad"} }).dump());
@@ -1401,6 +1489,9 @@ void DesenharBarraSessaoImGui(float& out_toolbar_h) {
         if (ImGui::MenuItem("Executar (Win + R)"))     EnviarComboTeclas({ {VK_LWIN, true}, {'R', false} });
         if (ImGui::MenuItem("Area de Trabalho (Win + D)")) EnviarComboTeclas({ {VK_LWIN, true}, {'D', false} });
         if (ImGui::MenuItem("Fechar Janela (Alt + F4)")) EnviarComboTeclas({ {VK_LMENU, false}, {VK_F4, false} });
+        ImGui::Separator();
+        ImGui::MenuItem("Ocultar Cursor Local (Evitar Cursor Duplo)", nullptr, &g_hide_local_cursor);
+        ImGui::MenuItem("Clipboard Universal Auto (Ctrl+C/V)", nullptr, &g_file_mgr.clip_sync_enabled);
         ImGui::Separator();
         if (ImGui::MenuItem("Soltar Teclas Presas")) {
             webrtc_pipeline::SendDataMessage(json({ {"action", "release_all_keys"} }).dump());
@@ -1476,8 +1567,64 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
     switch (uMsg) {
         case WM_APP + 1:
             return 0;
+        case WM_APP + 2:
+            if (in_session && g_has_video_frame && !g_file_mgr.visible) {
+                AtivarModoMouseGame(hwnd, !g_game_mouse_mode);
+            }
+            return 0;
+        case WM_APP + 3:
+            AtivarModoMouseGame(hwnd, false);
+            return 0;
+
+        case WM_CLIPBOARDUPDATE:
+            if (in_session) {
+                g_file_mgr.OnLocalClipboardChanged(hwnd);
+            }
+            return 0;
+
+        case WM_DROPFILES: {
+            HDROP hDrop = reinterpret_cast<HDROP>(wParam);
+            if (in_session && hDrop) {
+                UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
+                std::vector<std::string> dropped;
+                for (UINT i = 0; i < count && i < 2000; ++i) {
+                    UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
+                    if (len > 0) {
+                        std::wstring wp(len, L'\0');
+                        DragQueryFileW(hDrop, i, &wp[0], len + 1);
+                        dropped.push_back(clip_sync::WideToUtf8(wp));
+                    }
+                }
+                if (!dropped.empty()) g_file_mgr.OnLocalFilesDropped(dropped);
+            }
+            if (hDrop) DragFinish(hDrop);
+            return 0;
+        }
+
+        case WM_INPUT: {
+            if (g_game_mouse_mode && in_session && g_has_video_frame && !g_file_mgr.visible) {
+                UINT sz = 0;
+                GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_INPUT, nullptr, &sz, sizeof(RAWINPUTHEADER));
+                if (sz > 0 && sz <= 256) {
+                    uint8_t buf[256];
+                    if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_INPUT, buf, &sz, sizeof(RAWINPUTHEADER)) == sz) {
+                        auto* raw = reinterpret_cast<RAWINPUT*>(buf);
+                        if (raw->header.dwType == RIM_TYPEMOUSE) {
+                            const RAWMOUSE& m = raw->data.mouse;
+                            if (!(m.usFlags & MOUSE_MOVE_ABSOLUTE) && (m.lLastX != 0 || m.lLastY != 0)) {
+                                webrtc_pipeline::SendDataMessage(json({
+                                    {"action", "mouse_rel"}, {"dx", m.lLastX}, {"dy", m.lLastY}
+                                }).dump());
+                            }
+                        }
+                    }
+                }
+            }
+            return 0;
+        }
 
         case WM_KILLFOCUS:
+            AtivarModoMouseGame(hwnd, false);
             if (GetCapture() == hwnd) ReleaseCapture();
             if (in_session) {
                 webrtc_pipeline::SendDataMessage(json({ {"action", "release_all_keys"} }).dump());
@@ -1485,6 +1632,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             return 0;
 
         case WM_MOUSEMOVE: {
+            if (g_game_mouse_mode) return 0; // Em Modo Game, movimento vai 100% via WM_INPUT relativo!
             int mx = GET_X_LPARAM(lParam);
             int my = GET_Y_LPARAM(lParam);
             bool dragging = (GetCapture() == hwnd);
@@ -1495,6 +1643,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             return 0;
         }
         case WM_LBUTTONDOWN: {
+            if (g_game_mouse_mode && in_session) {
+                webrtc_pipeline::SendDataMessage(json({ {"action", "mouse_down"}, {"button", "left"} }).dump());
+                return 0;
+            }
             int mx = GET_X_LPARAM(lParam);
             int my = GET_Y_LPARAM(lParam);
             bool over = in_session && g_has_video_frame && !g_file_mgr.visible && PontoDentroDoVideo(mx, my);
@@ -1507,6 +1659,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             return 0;
         }
         case WM_LBUTTONUP: {
+            if (g_game_mouse_mode && in_session) {
+                webrtc_pipeline::SendDataMessage(json({ {"action", "mouse_up"}, {"button", "left"} }).dump());
+                return 0;
+            }
             int mx = GET_X_LPARAM(lParam);
             int my = GET_Y_LPARAM(lParam);
             bool had_cap = (GetCapture() == hwnd);
@@ -1517,6 +1673,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             return 0;
         }
         case WM_RBUTTONDOWN: {
+            if (g_game_mouse_mode && in_session) {
+                webrtc_pipeline::SendDataMessage(json({ {"action", "mouse_down"}, {"button", "right"} }).dump());
+                return 0;
+            }
             int mx = GET_X_LPARAM(lParam);
             int my = GET_Y_LPARAM(lParam);
             bool over = in_session && g_has_video_frame && !g_file_mgr.visible && PontoDentroDoVideo(mx, my);
@@ -1529,6 +1689,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             return 0;
         }
         case WM_RBUTTONUP: {
+            if (g_game_mouse_mode && in_session) {
+                webrtc_pipeline::SendDataMessage(json({ {"action", "mouse_up"}, {"button", "right"} }).dump());
+                return 0;
+            }
             int mx = GET_X_LPARAM(lParam);
             int my = GET_Y_LPARAM(lParam);
             bool had_cap = (GetCapture() == hwnd);
@@ -1539,6 +1703,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             return 0;
         }
         case WM_MBUTTONDOWN: {
+            if (g_game_mouse_mode && in_session) {
+                webrtc_pipeline::SendDataMessage(json({ {"action", "mouse_down"}, {"button", "middle"} }).dump());
+                return 0;
+            }
             int mx = GET_X_LPARAM(lParam);
             int my = GET_Y_LPARAM(lParam);
             bool over = in_session && g_has_video_frame && !g_file_mgr.visible && PontoDentroDoVideo(mx, my);
@@ -1551,6 +1719,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             return 0;
         }
         case WM_MBUTTONUP: {
+            if (g_game_mouse_mode && in_session) {
+                webrtc_pipeline::SendDataMessage(json({ {"action", "mouse_up"}, {"button", "middle"} }).dump());
+                return 0;
+            }
             int mx = GET_X_LPARAM(lParam);
             int my = GET_Y_LPARAM(lParam);
             bool had_cap = (GetCapture() == hwnd);
@@ -1561,6 +1733,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             return 0;
         }
         case WM_MOUSEWHEEL: {
+            if (g_game_mouse_mode && in_session) {
+                webrtc_pipeline::SendDataMessage(json({ {"action", "mouse_wheel"}, {"delta", GET_WHEEL_DELTA_WPARAM(wParam)} }).dump());
+                return 0;
+            }
             POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
             ScreenToClient(hwnd, &pt);
             bool over = in_session && g_has_video_frame && !g_file_mgr.visible && PontoDentroDoVideo(pt.x, pt.y);
@@ -1717,6 +1893,7 @@ int main(int argc, char* argv[]) {
                         } catch (...) {}
                     });
                     webrtc_pipeline::Initialize(webrtc_pipeline::Role::ADMIN, "stun:stun.l.google.com:19302");
+                    g_file_mgr.StartSession();
                     webrtc_pipeline::StartConnection();
                 } else if (tipo == "error") {
                     DesconectarSessaoAtual("Erro: " + resposta.value("msg", "Host Indisponivel"));
@@ -1763,7 +1940,7 @@ int main(int argc, char* argv[]) {
     RegisterClassW(&wc);
 
     g_hWnd = CreateWindowExW(
-        0, L"RemoteNoobAdminProV4Class", L"Remote Noob Pro v4",
+        0, L"RemoteNoobAdminProV4Class", L"Remote Noob Pro v5",
         WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, g_winW, g_winH,
         NULL, NULL, GetModuleHandle(NULL), NULL
     );
@@ -1776,6 +1953,8 @@ int main(int argc, char* argv[]) {
     }
 
     AtivarBarraTituloEscuraWin11(g_hWnd);
+    AddClipboardFormatListener(g_hWnd);
+    DragAcceptFiles(g_hWnd, TRUE);
     g_kbdHook = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKeyboardProc, GetModuleHandle(NULL), 0);
 
     IMGUI_CHECKVERSION();
@@ -1794,6 +1973,7 @@ int main(int argc, char* argv[]) {
     auto last_ui_present = fps_t0;
     int fps_frames = 0;
     size_t fps_bytes = 0;
+    DecodedFrame render_frame; // Reutilizavel via swap (ZERO copia de 3 MB na thread principal!)
 
     MSG msg = {};
     while (g_running) {
@@ -1812,42 +1992,42 @@ int main(int argc, char* argv[]) {
             g_resize_pending = false;
             g_pContext->OMSetRenderTargets(0, nullptr, nullptr);
             if (g_pRTV) { g_pRTV->Release(); g_pRTV = nullptr; }
-            g_pSwapChain->ResizeBuffers(0, g_pendingW, g_pendingH, DXGI_FORMAT_UNKNOWN, 0);
+            g_pSwapChain->ResizeBuffers(0, g_pendingW, g_pendingH, DXGI_FORMAT_UNKNOWN,
+                                        g_allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
             RecriarRenderTarget();
         }
 
         bool new_video_frame = false;
         if (g_app_state == AppState::CONNECTED) {
-            DecodedFrame local_copy;
             {
                 std::lock_guard<std::mutex> lock(g_dec_mutex);
                 if (g_latest_frame.seq != g_last_rendered_seq && g_latest_frame.width > 0) {
-                    local_copy = g_latest_frame;
-                    g_last_rendered_seq = g_latest_frame.seq;
+                    std::swap(render_frame, g_latest_frame);
+                    g_last_rendered_seq = render_frame.seq;
                     new_video_frame = true;
                 }
             }
 
             if (new_video_frame) {
-                if (g_texW != local_copy.width || g_texH != local_copy.height ||
-                    g_texCW != local_copy.chromaW || g_texCH != local_copy.chromaH) {
-                    CriarTexturasYUV(local_copy.width, local_copy.height, local_copy.chromaW, local_copy.chromaH);
+                if (g_texW != render_frame.width || g_texH != render_frame.height ||
+                    g_texCW != render_frame.chromaW || g_texCH != render_frame.chromaH) {
+                    CriarTexturasYUV(render_frame.width, render_frame.height, render_frame.chromaW, render_frame.chromaH);
                 }
                 if (g_pTexY && g_pTexU && g_pTexV) {
-                    UploadPlanoCompacto(g_pTexY, local_copy.planeY.data(), local_copy.width, local_copy.height);
-                    UploadPlanoCompacto(g_pTexU, local_copy.planeU.data(), local_copy.chromaW, local_copy.chromaH);
-                    UploadPlanoCompacto(g_pTexV, local_copy.planeV.data(), local_copy.chromaW, local_copy.chromaH);
-                    g_cur_vid_w = local_copy.width; g_cur_vid_h = local_copy.height;
-                    g_cur_cw = local_copy.chromaW; g_cur_ch = local_copy.chromaH;
-                    g_last_dec_ms = local_copy.dec_ms;
-                    g_cur_full_range = local_copy.isFullRange;
+                    UploadPlanoCompacto(g_pTexY, render_frame.planeY.data(), render_frame.width, render_frame.height);
+                    UploadPlanoCompacto(g_pTexU, render_frame.planeU.data(), render_frame.chromaW, render_frame.chromaH);
+                    UploadPlanoCompacto(g_pTexV, render_frame.planeV.data(), render_frame.chromaW, render_frame.chromaH);
+                    g_cur_vid_w = render_frame.width; g_cur_vid_h = render_frame.height;
+                    g_cur_cw = render_frame.chromaW; g_cur_ch = render_frame.chromaH;
+                    g_last_dec_ms = render_frame.dec_ms;
+                    g_cur_full_range = render_frame.isFullRange;
                     g_has_video_frame = true;
 
                     fps_frames++;
-                    fps_bytes += local_copy.encoded_bytes;
+                    fps_bytes += render_frame.encoded_bytes;
                     auto now = std::chrono::steady_clock::now();
                     auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - fps_t0).count();
-                    if (ms >= 1000) {
+                    if (ms >= 500) {
                         g_fps = (fps_frames * 1000.0) / ms;
                         g_mbps = (fps_bytes * 8.0) / (ms * 1000.0);
                         fps_frames = 0; fps_bytes = 0; fps_t0 = now;
@@ -1866,10 +2046,14 @@ int main(int argc, char* argv[]) {
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
 
-        if (g_app_state == AppState::CONNECTED && g_mouse_over_video && !ImGui::GetIO().WantCaptureMouse && !g_file_mgr.visible) {
-            std::string shape;
-            { std::lock_guard<std::mutex> lock(g_cursor_mutex); shape = g_remote_cursor_shape; }
-            ImGui::SetMouseCursor(MapearFormaCursorImGui(shape));
+        if (g_app_state == AppState::CONNECTED && !ImGui::GetIO().WantCaptureMouse && !g_file_mgr.visible) {
+            if (g_game_mouse_mode || (g_mouse_over_video && g_hide_local_cursor)) {
+                ImGui::SetMouseCursor(ImGuiMouseCursor_None);
+            } else if (g_mouse_over_video) {
+                std::string shape;
+                { std::lock_guard<std::mutex> lock(g_cursor_mutex); shape = g_remote_cursor_shape; }
+                ImGui::SetMouseCursor(MapearFormaCursorImGui(shape));
+            }
         }
 
         float toolbar_h = 0.0f;
@@ -1958,10 +2142,15 @@ int main(int argc, char* argv[]) {
         g_pContext->RSSetViewports(1, &fullVp);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
 
-        if (g_app_state == AppState::CONNECTED) g_pSwapChain->Present(0, 0);
-        else g_pSwapChain->Present(1, 0);
+        if (g_app_state == AppState::CONNECTED) {
+            g_pSwapChain->Present(0, g_allow_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
+        } else {
+            g_pSwapChain->Present(1, 0);
+        }
     }
 
+    AtivarModoMouseGame(g_hWnd, false);
+    if (g_hWnd) RemoveClipboardFormatListener(g_hWnd);
     if (g_kbdHook) UnhookWindowsHookEx(g_kbdHook);
     g_running = false;
     g_enc_cv.notify_all();

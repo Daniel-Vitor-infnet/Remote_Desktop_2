@@ -1,5 +1,11 @@
-out
+out/
 .vs/
-Extras
+Extras/
 repomix-output.xml
 repomix-output.txt
+installer/bin/
+installer/obj/
+*.bak
+*.pdb
+*.user
+contacts.json

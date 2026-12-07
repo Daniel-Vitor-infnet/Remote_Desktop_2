@@ -54,6 +54,7 @@ namespace {
     std::atomic<int64_t> g_last_input_ms{ 0 };
     bool g_use_test_pattern = false;
     bool g_force_gdi = false;
+    bool g_silent_mode = false;
 
     std::mutex g_session_mutex;
     std::thread g_video_thread;
@@ -217,6 +218,7 @@ void CarregarConfiguracao(int argc, char* argv[]) {
         else if (arg == "--quality" && i + 1 < argc) g_quality_mode = argv[++i];
         else if (arg == "--test-pattern") g_use_test_pattern = true;
         else if (arg == "--gdi") g_force_gdi = true;
+        else if (arg == "--silent" || arg == "--tray") g_silent_mode = true;
     }
 }
 
@@ -369,13 +371,16 @@ void SincronizarFormaCursor(std::string& last_shape) {
     };
 
     CURSORINFO ci = { sizeof(CURSORINFO) };
-    if (!GetCursorInfo(&ci) || !(ci.flags & CURSOR_SHOWING)) return;
-
     std::string detected = "arrow";
-    for (const auto& entry : kCursorMap) {
-        if (ci.hCursor == LoadCursorA(NULL, entry.idc)) {
-            detected = entry.name;
-            break;
+    if (!GetCursorInfo(&ci) || !(ci.flags & CURSOR_SHOWING) || !ci.hCursor) {
+        // Jogo 3D ou fullscreen ocultou o cursor do Windows -> oculta cursor local no Admin!
+        detected = "hidden";
+    } else {
+        for (const auto& entry : kCursorMap) {
+            if (ci.hCursor == LoadCursorA(NULL, entry.idc)) {
+                detected = entry.name;
+                break;
+            }
         }
     }
     if (detected != last_shape) {
@@ -398,9 +403,9 @@ AVCodecContext* AbrirMelhorEncoderH264(int capture_w, int capture_h, int enc_w, 
     const bool same_size = (capture_w == enc_w && capture_h == enc_h);
 
     int64_t max_bitrate = CalcularMaxBitrate(enc_w, enc_h);
-    if (is_potato) max_bitrate = 4000000;
-    else if (is_game) max_bitrate = static_cast<int64_t>(max_bitrate * 1.15);
-    else if (want_444) max_bitrate = static_cast<int64_t>(max_bitrate * 1.3);
+    if (is_potato) max_bitrate = 4500000;
+    else if (is_game) max_bitrate = static_cast<int64_t>(max_bitrate * 1.35);
+    else if (want_444) max_bitrate = static_cast<int64_t>(max_bitrate * 1.30);
 
     auto tentar_abrir = [&](const char* codec_name, bool require_mf_hw, bool use_444, bool nvenc_bgr0) -> AVCodecContext* {
         const AVCodec* codec = avcodec_find_encoder_by_name(codec_name);
@@ -417,7 +422,8 @@ AVCodecContext* AbrirMelhorEncoderH264(int capture_w, int capture_h, int enc_w, 
         c->max_b_frames = 0;
         c->bit_rate = 0;
         c->rc_max_rate = max_bitrate;
-        c->rc_buffer_size = static_cast<int>(max_bitrate / 4);
+        c->rc_buffer_size = static_cast<int>(max_bitrate / 2); // Respiro VBV para 60 FPS sem queda em giros rapidos
+        c->slices = 4; // 4 slices paralelos -> decode multi-thread FF_THREAD_SLICE com 0ms de latencia no Admin!
         c->pix_fmt = use_444 ? AV_PIX_FMT_YUV444P : AV_PIX_FMT_YUV420P;
         c->color_range = AVCOL_RANGE_JPEG;
         c->colorspace = AVCOL_SPC_BT709;
@@ -437,10 +443,13 @@ AVCodecContext* AbrirMelhorEncoderH264(int capture_w, int capture_h, int enc_w, 
             av_opt_set(c->priv_data, "profile", use_444 ? "high444p" : "high", 0);
             av_opt_set(c->priv_data, "zerolatency", "1", 0);
             av_opt_set(c->priv_data, "delay", "0", 0);
+            av_opt_set(c->priv_data, "spatial-aq", "0", 0);
+            av_opt_set(c->priv_data, "temporal-aq", "0", 0);
+            av_opt_set(c->priv_data, "b_ref_mode", "disabled", 0);
             if (is_game) {
-                // VBR com teto + CQ 19 evita picos de 500 KB por frame em jogos rapidos
+                // VBR + CQ 21: mantem 60 FPS cravados em movimento rapido sem estourar rajada UDP
                 av_opt_set(c->priv_data, "rc", "vbr", 0);
-                av_opt_set(c->priv_data, "cq", "19", 0);
+                av_opt_set(c->priv_data, "cq", "21", 0);
             } else {
                 av_opt_set(c->priv_data, "rc", "constqp", 0);
                 av_opt_set(c->priv_data, "qp", is_potato ? "25" : (use_444 ? "15" : "17"), 0);
@@ -483,10 +492,10 @@ AVCodecContext* AbrirMelhorEncoderH264(int capture_w, int capture_h, int enc_w, 
             av_opt_set(c->priv_data, "profile", use_444 ? "high444" : "high", 0);
             av_opt_set(c->priv_data, "crf", is_potato ? "25" : (is_game ? "20" : (use_444 ? "15" : "17")), 0);
             std::string params =
-                "rc-lookahead=0:sync-lookahead=0:sliced-threads=1:repeat-headers=1:"
+                "rc-lookahead=0:sync-lookahead=0:sliced-threads=1:slices=4:repeat-headers=1:"
                 "annexb=1:bframes=0:ref=1:scenecut=0:vbv-maxrate=" +
                 std::to_string(max_bitrate / 1000) +
-                ":vbv-bufsize=" + std::to_string(max_bitrate / 4000);
+                ":vbv-bufsize=" + std::to_string(max_bitrate / 2000);
             av_opt_set(c->priv_data, "x264-params", params.c_str(), 0);
         }
 
@@ -788,16 +797,161 @@ void ProcessoDeVideo() {
     IDXGIOutput1* pDxgiOutput1 = nullptr;
     IDXGIOutputDuplication* pDeskDupl = nullptr;
     ID3D11Texture2D* pStagingTexture = nullptr;
-
-    AVCodecContext* c = nullptr;
-    AVFrame* frame = av_frame_alloc();
-    AVPacket* pkt = av_packet_alloc();
-    SwsContext* sws_ctx = nullptr;
     GdiCapturer gdi;
 
-    int capture_w = 0, capture_h = 0, enc_w = 0, enc_h = 0;
+    int dxgi_w = 0, dxgi_h = 0;
     enum class CapMode { DXGI, GDI };
     CapMode mode = g_force_gdi ? CapMode::GDI : CapMode::DXGI;
+
+    // =================== PIPELINE ASSINCRONO 2 THREADS (CAPTURA <-> ENCODE/SRTP) ===================
+    // Zero malloc por frame: dois buffers BGRA pre-alocados trocados via swap (< 0.001 ms de lock!)
+    struct AsyncFrameBridge {
+        std::mutex mtx;
+        std::condition_variable cv;
+        std::vector<uint8_t> pending_bgra;
+        int pending_w = 0;
+        int pending_h = 0;
+        uint64_t pending_seq = 0;
+        bool stop = false;
+        std::atomic<bool> encoder_ready{ false };
+        std::atomic<uint64_t> sent_count{ 0 };
+    } bridge;
+
+    std::vector<uint8_t> cap_scratch;
+
+    auto push_frame_to_encoder = [&](const uint8_t* src, int src_pitch, int w, int h) {
+        if (!src || w < 64 || h < 64) return;
+        const size_t row_bytes = static_cast<size_t>(w) * 4;
+        const size_t total_bytes = row_bytes * static_cast<size_t>(h);
+        if (cap_scratch.size() != total_bytes) cap_scratch.resize(total_bytes);
+        if (src_pitch == static_cast<int>(row_bytes)) {
+            std::memcpy(cap_scratch.data(), src, total_bytes);
+        } else {
+            for (int y = 0; y < h; ++y) {
+                std::memcpy(cap_scratch.data() + static_cast<size_t>(y) * row_bytes,
+                            src + static_cast<size_t>(y) * src_pitch, row_bytes);
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(bridge.mtx);
+            bridge.pending_bgra.swap(cap_scratch);
+            bridge.pending_w = w;
+            bridge.pending_h = h;
+            bridge.pending_seq++;
+        }
+        bridge.cv.notify_one();
+    };
+
+    auto start_tp = std::chrono::steady_clock::now();
+
+    std::thread encode_thread([&]() {
+        timeBeginPeriod(1);
+        AVCodecContext* c = nullptr;
+        AVFrame* frame = av_frame_alloc();
+        AVPacket* pkt = av_packet_alloc();
+        SwsContext* sws_ctx = nullptr;
+        std::vector<uint8_t> work_bgra;
+        int capture_w = 0, capture_h = 0, enc_w = 0, enc_h = 0;
+        uint64_t last_seq = 0;
+        uint64_t local_sent = 0;
+        bool has_frame_ready = false;
+        auto last_enc_tp = std::chrono::steady_clock::now() - std::chrono::milliseconds(100);
+
+        auto ensure_encoder = [&](int new_w, int new_h, bool force_reopen) -> bool {
+            if (new_w < 64 || new_h < 64) return false;
+            int target_enc_w = 0, target_enc_h = 0;
+            CalcularDimensoesEncoder(new_w, new_h, target_enc_w, target_enc_h);
+
+            bool need_reopen = (!c || force_reopen || new_w != capture_w || new_h != capture_h ||
+                                target_enc_w != enc_w || target_enc_h != enc_h);
+            if (!need_reopen) return true;
+
+            capture_w = new_w;
+            capture_h = new_h;
+            enc_w = target_enc_w;
+            enc_h = target_enc_h;
+
+            AVCodecContext* new_c = AbrirMelhorEncoderH264(capture_w, capture_h, enc_w, enc_h);
+            if (!new_c) return false;
+            if (c) avcodec_free_context(&c);
+            c = new_c;
+            av_frame_unref(frame);
+            frame->format = c->pix_fmt;
+            frame->width = c->width;
+            frame->height = c->height;
+            av_frame_get_buffer(frame, 0);
+            if (sws_ctx) sws_freeContext(sws_ctx);
+            sws_ctx = CriarSwsRapidoBT709(capture_w, capture_h, enc_w, enc_h, c->pix_fmt);
+            g_force_keyframe = true;
+            bridge.encoder_ready = true;
+            return true;
+        };
+
+        while (g_session_active) {
+            bool got_new = false;
+            int fw = 0, fh = 0;
+            {
+                std::unique_lock<std::mutex> lock(bridge.mtx);
+                bridge.cv.wait_for(lock, std::chrono::milliseconds(30), [&]() {
+                    return bridge.stop || !g_session_active || bridge.pending_seq != last_seq || g_force_keyframe.load();
+                });
+                if (bridge.stop || !g_session_active) break;
+                if (bridge.pending_seq != last_seq && !bridge.pending_bgra.empty()) {
+                    work_bgra.swap(bridge.pending_bgra);
+                    fw = bridge.pending_w;
+                    fh = bridge.pending_h;
+                    last_seq = bridge.pending_seq;
+                    got_new = true;
+                }
+            }
+
+            if (!webrtc_pipeline::IsVideoTrackOpen()) { Sleep(8); continue; }
+
+            bool qual_dirty = g_quality_dirty.exchange(false);
+            if (got_new) {
+                if (!ensure_encoder(fw, fh, qual_dirty)) { Sleep(50); continue; }
+                PreencherFrameDeBGRA(c, sws_ctx, frame, work_bgra.data(), fw * 4, capture_w, capture_h);
+                has_frame_ready = true;
+            } else if (qual_dirty && capture_w >= 64 && capture_h >= 64 && !work_bgra.empty()) {
+                if (ensure_encoder(capture_w, capture_h, true)) {
+                    PreencherFrameDeBGRA(c, sws_ctx, frame, work_bgra.data(), capture_w * 4, capture_w, capture_h);
+                    has_frame_ready = true;
+                }
+            }
+
+            auto now_enc = std::chrono::steady_clock::now();
+            auto ms_since_last = std::chrono::duration_cast<std::chrono::milliseconds>(now_enc - last_enc_tp).count();
+            bool need_kf = g_force_keyframe.load();
+            bool need_ka = has_frame_ready && (ms_since_last >= 1000);
+
+            if (has_frame_ready && c && (got_new || need_kf || need_ka)) {
+                // Pacing leve para nao passar de ~65 FPS e saturar UDP em cenas super leves
+                if (got_new && !need_kf && ms_since_last < 13) {
+                    Sleep(static_cast<DWORD>(13 - ms_since_last));
+                    now_enc = std::chrono::steady_clock::now();
+                }
+                uint64_t elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(now_enc - start_tp).count();
+                if (!CodificarEEnviar(c, frame, pkt, elapsed_us, local_sent)) {
+                    if (c && c->pix_fmt == AV_PIX_FMT_BGR0) {
+                        std::cout << "[REMOTE] NVENC BGR0 falhou; alternando para NV12/fallback..." << std::endl;
+                        g_disable_nvenc_bgr0 = true;
+                    }
+                    if (ensure_encoder(capture_w, capture_h, true) && !work_bgra.empty()) {
+                        PreencherFrameDeBGRA(c, sws_ctx, frame, work_bgra.data(), capture_w * 4, capture_w, capture_h);
+                    }
+                } else {
+                    bridge.sent_count = local_sent;
+                }
+                last_enc_tp = now_enc;
+            }
+        }
+
+        if (sws_ctx) sws_freeContext(sws_ctx);
+        if (c) avcodec_free_context(&c);
+        if (frame) av_frame_free(&frame);
+        if (pkt) av_packet_free(&pkt);
+        timeEndPeriod(1);
+    });
 
     auto release_dxgi = [&]() {
         if (pStagingTexture) { pStagingTexture->Release(); pStagingTexture = nullptr; }
@@ -808,41 +962,14 @@ void ProcessoDeVideo() {
     };
 
     auto cleanup_all = [&]() {
+        {
+            std::lock_guard<std::mutex> lock(bridge.mtx);
+            bridge.stop = true;
+        }
+        bridge.cv.notify_all();
+        if (encode_thread.joinable()) encode_thread.join();
         gdi.ReleaseAll();
-        if (sws_ctx) { sws_freeContext(sws_ctx); sws_ctx = nullptr; }
-        if (c) { avcodec_free_context(&c); c = nullptr; }
-        if (frame) { av_frame_free(&frame); frame = nullptr; }
-        if (pkt) { av_packet_free(&pkt); pkt = nullptr; }
         release_dxgi();
-    };
-
-    auto ensure_encoder = [&](int new_w, int new_h, bool force_reopen) -> bool {
-        if (new_w < 64 || new_h < 64) return false;
-        int target_enc_w = 0, target_enc_h = 0;
-        CalcularDimensoesEncoder(new_w, new_h, target_enc_w, target_enc_h);
-
-        bool need_reopen = (!c || force_reopen || new_w != capture_w || new_h != capture_h ||
-                            target_enc_w != enc_w || target_enc_h != enc_h);
-        if (!need_reopen) return true;
-
-        capture_w = new_w;
-        capture_h = new_h;
-        enc_w = target_enc_w;
-        enc_h = target_enc_h;
-
-        AVCodecContext* new_c = AbrirMelhorEncoderH264(capture_w, capture_h, enc_w, enc_h);
-        if (!new_c) return false;
-        if (c) avcodec_free_context(&c);
-        c = new_c;
-        av_frame_unref(frame);
-        frame->format = c->pix_fmt;
-        frame->width = c->width;
-        frame->height = c->height;
-        av_frame_get_buffer(frame, 0);
-        if (sws_ctx) sws_freeContext(sws_ctx);
-        sws_ctx = CriarSwsRapidoBT709(capture_w, capture_h, enc_w, enc_h, c->pix_fmt);
-        g_force_keyframe = true;
-        return true;
     };
 
     auto init_dxgi_duplication_only = [&]() -> HRESULT {
@@ -877,12 +1004,9 @@ void ProcessoDeVideo() {
             return hr;
         }
 
+        dxgi_w = new_w;
+        dxgi_h = new_h;
         g_active_capture_mode = "DXGI";
-        if (!ensure_encoder(new_w, new_h, false)) {
-            pStagingTexture->Release(); pStagingTexture = nullptr;
-            pDeskDupl->Release(); pDeskDupl = nullptr;
-            return E_FAIL;
-        }
         return S_OK;
     };
 
@@ -950,15 +1074,13 @@ void ProcessoDeVideo() {
             mode = CapMode::GDI;
             g_active_capture_mode = "GDI";
         } else {
-            std::cout << "[REMOTE] Captura DXGI inicializada (" << capture_w << "x" << capture_h << ")." << std::endl;
+            std::cout << "[REMOTE] Captura DXGI inicializada (" << dxgi_w << "x" << dxgi_h << ")." << std::endl;
         }
     } else {
         g_active_capture_mode = "GDI";
         std::cout << "[REMOTE] Captura GDI forcada via --gdi." << std::endl;
     }
 
-    auto start_tp = std::chrono::steady_clock::now();
-    auto last_encode_tp = start_tp - std::chrono::milliseconds(100);
     auto last_cursor_tp = start_tp;
     auto dxgi_enter_tp = start_tp;
     auto dxgi_last_frame_tp = start_tp;
@@ -968,8 +1090,6 @@ void ProcessoDeVideo() {
     bool dxgi_delivered_any = false;
     int dxgi_fail_count = 0;
     int gdi_fail_count = 0;
-    int encode_fail_count = 0;
-    uint64_t sent_count = 0;
     std::string last_cursor_shape;
 
     auto switch_to_gdi = [&](const char* motivo) {
@@ -981,20 +1101,14 @@ void ProcessoDeVideo() {
         gdi_fail_count = 0;
         gdi_last_dxgi_probe_tp = std::chrono::steady_clock::now();
         std::cout << "[REMOTE] Alternando para captura GDI: " << motivo << std::endl;
-        if (c) EnviarHostInfo();
+        if (bridge.encoder_ready.load()) EnviarHostInfo();
     };
 
     while (g_session_active) {
         if (!webrtc_pipeline::IsVideoTrackOpen()) { Sleep(10); continue; }
 
-        if (g_quality_dirty.exchange(false)) {
-            if (capture_w >= 64 && capture_h >= 64) {
-                ensure_encoder(capture_w, capture_h, true);
-            }
-        }
-
         auto now = std::chrono::steady_clock::now();
-        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_cursor_tp).count() >= 25) {
+        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_cursor_tp).count() >= 20) {
             SincronizarFormaCursor(last_cursor_shape);
             last_cursor_tp = now;
         }
@@ -1002,9 +1116,8 @@ void ProcessoDeVideo() {
         if (mode == CapMode::DXGI) {
             IDXGIResource* pDesktopResource = nullptr;
             DXGI_OUTDUPL_FRAME_INFO frameInfo = {};
-            HRESULT hrCapture = pDeskDupl ? pDeskDupl->AcquireNextFrame(4, &frameInfo, &pDesktopResource) : DXGI_ERROR_ACCESS_LOST;
+            HRESULT hrCapture = pDeskDupl ? pDeskDupl->AcquireNextFrame(2, &frameInfo, &pDesktopResource) : DXGI_ERROR_ACCESS_LOST;
 
-            bool desktop_changed = false;
             if (SUCCEEDED(hrCapture)) {
                 dxgi_fail_count = 0;
                 if (frameInfo.AccumulatedFrames > 0 || !has_desktop_frame) {
@@ -1015,11 +1128,9 @@ void ProcessoDeVideo() {
 
                         D3D11_MAPPED_SUBRESOURCE mapped = {};
                         if (SUCCEEDED(pContext->Map(pStagingTexture, 0, D3D11_MAP_READ, 0, &mapped))) {
-                            PreencherFrameDeBGRA(c, sws_ctx, frame,
-                                                 reinterpret_cast<const uint8_t*>(mapped.pData),
-                                                 static_cast<int>(mapped.RowPitch), capture_w, capture_h);
+                            push_frame_to_encoder(reinterpret_cast<const uint8_t*>(mapped.pData),
+                                                  static_cast<int>(mapped.RowPitch), dxgi_w, dxgi_h);
                             pContext->Unmap(pStagingTexture, 0);
-                            desktop_changed = true;
                             has_desktop_frame = true;
                             dxgi_delivered_any = true;
                             dxgi_last_frame_tp = std::chrono::steady_clock::now();
@@ -1039,13 +1150,11 @@ void ProcessoDeVideo() {
                     AcordarDisplaySemMoverMouse();
                     int gw = 0, gh = 0;
                     if (gdi.Capture(gw, gh)) {
-                        if (gw == capture_w && gh == capture_h) {
-                            PreencherFrameDeBGRA(c, sws_ctx, frame, gdi.Data(), gw * 4, capture_w, capture_h);
-                            has_desktop_frame = true;
-                            desktop_changed = true;
-                            g_force_keyframe = true;
-                            std::cout << "[REMOTE] Bootstrap GDI enviou frame inicial (DXGI ocioso)." << std::endl;
-                        } else {
+                        push_frame_to_encoder(gdi.Data(), gw * 4, gw, gh);
+                        has_desktop_frame = true;
+                        g_force_keyframe = true;
+                        std::cout << "[REMOTE] Bootstrap GDI enviou frame inicial (DXGI ocioso)." << std::endl;
+                        if (gw != dxgi_w || gh != dxgi_h) {
                             switch_to_gdi("resolucao GDI difere do output DXGI ocioso");
                             continue;
                         }
@@ -1063,7 +1172,6 @@ void ProcessoDeVideo() {
                     continue;
                 }
             } else {
-                // DXGI_ERROR_ACCESS_LOST, E_ACCESSDENIED, DXGI_ERROR_SESSION_DISCONNECTED, etc.
                 has_desktop_frame = false;
                 dxgi_fail_count++;
                 SincronizarDesktopDeEntrada();
@@ -1087,26 +1195,6 @@ void ProcessoDeVideo() {
                 }
                 continue;
             }
-
-            auto now_enc = std::chrono::steady_clock::now();
-            auto ms_since_last = std::chrono::duration_cast<std::chrono::milliseconds>(now_enc - last_encode_tp).count();
-            bool need_keyframe = g_force_keyframe.load();
-            bool need_keepalive = has_desktop_frame && (ms_since_last >= 1000);
-
-            if (has_desktop_frame && (need_keyframe || need_keepalive || (desktop_changed && ms_since_last >= 12))) {
-                uint64_t elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(now_enc - start_tp).count();
-                if (!CodificarEEnviar(c, frame, pkt, elapsed_us, sent_count)) {
-                    encode_fail_count++;
-                    if (c && c->pix_fmt == AV_PIX_FMT_BGR0) {
-                        std::cout << "[REMOTE] NVENC BGR0 falhou no envio; alternando para NV12/fallback..." << std::endl;
-                        g_disable_nvenc_bgr0 = true;
-                    }
-                    ensure_encoder(capture_w, capture_h, true);
-                } else {
-                    encode_fail_count = 0;
-                }
-                last_encode_tp = now_enc;
-            }
         } else {
             // ================= MODO GDI DINAMICO (HEADLESS / SEM MONITOR / FALLBACK) =================
             auto t0 = std::chrono::steady_clock::now();
@@ -1115,26 +1203,9 @@ void ProcessoDeVideo() {
 
             if (ok_cap) {
                 gdi_fail_count = 0;
-                if (!ensure_encoder(gw, gh, false)) {
-                    Sleep(100);
-                    continue;
-                }
-                if (sent_count == 0) EnviarStatusHost("", false);
-                PreencherFrameDeBGRA(c, sws_ctx, frame, gdi.Data(), gw * 4, capture_w, capture_h);
-                uint64_t elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(t0 - start_tp).count();
-                if (!CodificarEEnviar(c, frame, pkt, elapsed_us, sent_count)) {
-                    encode_fail_count++;
-                    if (c && c->pix_fmt == AV_PIX_FMT_BGR0) {
-                        std::cout << "[REMOTE/GDI] NVENC BGR0 falhou; alternando para NV12/fallback..." << std::endl;
-                        g_disable_nvenc_bgr0 = true;
-                    }
-                    ensure_encoder(capture_w, capture_h, true);
-                } else {
-                    encode_fail_count = 0;
-                }
-                last_encode_tp = t0;
+                if (bridge.sent_count.load() == 0) EnviarStatusHost("", false);
+                push_frame_to_encoder(gdi.Data(), gw * 4, gw, gh);
 
-                // Se nao forcamos --gdi, verifica a cada 6s de forma leve se surgiu um monitor/display DXGI ativo
                 if (!g_force_gdi &&
                     std::chrono::duration_cast<std::chrono::milliseconds>(t0 - gdi_last_dxgi_probe_tp).count() >= 6000) {
                     gdi_last_dxgi_probe_tp = t0;
@@ -1146,8 +1217,8 @@ void ProcessoDeVideo() {
                             dxgi_fail_count = 0;
                             dxgi_enter_tp = std::chrono::steady_clock::now();
                             dxgi_last_frame_tp = dxgi_enter_tp;
-                            std::cout << "[REMOTE] Display DXGI detectado! Promovendo GDI -> DXGI (" << capture_w << "x" << capture_h << ")." << std::endl;
-                            EnviarHostInfo();
+                            std::cout << "[REMOTE] Display DXGI detectado! Promovendo GDI -> DXGI (" << dxgi_w << "x" << dxgi_h << ")." << std::endl;
+                            if (bridge.encoder_ready.load()) EnviarHostInfo();
                             continue;
                         }
                     }
@@ -1161,7 +1232,6 @@ void ProcessoDeVideo() {
                         EnviarStatusHost("Desktop inacessivel (UAC/Tela de bloqueio/Sem sessao ativa). Aguardando retomada...");
                     }
                 }
-                // Tenta DXGI tambem caso o desktop tenha acabado de voltar via RDP/monitor
                 if (!g_force_gdi && gdi_fail_count % 8 == 0 && ExisteOutputDXGIAtivo()) {
                     if (SUCCEEDED(init_full_dxgi_stack())) {
                         mode = CapMode::DXGI;
@@ -1179,7 +1249,7 @@ void ProcessoDeVideo() {
             }
 
             auto frame_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-            if (frame_ms < 16) Sleep(static_cast<DWORD>(16 - frame_ms));
+            if (frame_ms < 14) Sleep(static_cast<DWORD>(14 - frame_ms));
         }
     }
 
@@ -1214,6 +1284,7 @@ void IniciarSessaoVideo() {
     }
     g_session_active = true;
     g_force_keyframe = true;
+    g_file_service.StartSession();
     g_video_thread = std::thread(ProcessoDeVideo);
 }
 
@@ -1309,6 +1380,19 @@ void ProcessarComandoInput(const std::string& data_json) {
             input.mi.dy = absY;
             input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
             EnviarInputSeguro(input);
+        } else if (acao == "mouse_rel") {
+            // Movimento relativo puro para jogos 3D / FPS (sem SetCursorPos, sem limite de borda!)
+            g_last_input_ms = now_ms;
+            int dx = cmd.value("dx", 0);
+            int dy = cmd.value("dy", 0);
+            if (dx != 0 || dy != 0) {
+                INPUT input = {};
+                input.type = INPUT_MOUSE;
+                input.mi.dx = static_cast<LONG>(dx);
+                input.mi.dy = static_cast<LONG>(dy);
+                input.mi.dwFlags = MOUSEEVENTF_MOVE;
+                EnviarInputSeguro(input);
+            }
         } else if (acao == "mouse_down" || acao == "mouse_up") {
             g_last_input_ms = now_ms;
             SincronizarDesktopDeEntrada();
@@ -1438,9 +1522,11 @@ void SignalingWorkerLoop() {
 
 int main(int argc, char* argv[]) {
     AtivarDpiAwarenessCompativel();
-    std::cout << ">>> REMOTE NOOB HOST v4.1 (Headless DXGI/GDI Resiliente + 60 FPS + Input HDESK + Silent Files) <<<" << std::endl;
-
     CarregarConfiguracao(argc, argv);
+    if (g_silent_mode) {
+        if (HWND hCon = GetConsoleWindow()) ShowWindow(hCon, SW_HIDE);
+    }
+    std::cout << ">>> REMOTE NOOB HOST v5.0 PRO (60 FPS Async + Headless + GameMouse + Silent Clip/Files) <<<" << std::endl;
 
     webrtc_pipeline::SetOnSignalingMessage([](const std::string& msg) {
         if (g_webSocket.getReadyState() == ix::ReadyState::Open) g_webSocket.send(msg);

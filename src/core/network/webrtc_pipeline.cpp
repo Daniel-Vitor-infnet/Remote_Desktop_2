@@ -3,6 +3,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <map>
 #include <variant>
 #include <vector>
 #include <chrono>
@@ -17,7 +18,7 @@ namespace webrtc_pipeline {
     namespace {
         constexpr uint8_t kH264PayloadType = 96;
         constexpr rtc::SSRC kVideoSsrc = 42;
-        constexpr uint16_t kMaxRtpFragmentSize = 1180; // Seguro para LAN, Wi-Fi, PPPoE e VPN sem fragmentacao IP
+        constexpr uint16_t kMaxRtpFragmentSize = 1160; // Seguro para LAN, Wi-Fi, PPPoE e VPN sem fragmentacao IP
 
         std::mutex g_state_mutex;
         std::shared_ptr<rtc::PeerConnection> g_pc;
@@ -39,21 +40,20 @@ namespace webrtc_pipeline {
 
         Role g_role = Role::HOST;
 
-        // Depacketizador H.264 RTP de latencia ZERO:
-        // Emite o Access Unit no instante em que o bit Marker (M=1) chega,
-        // sem esperar o proximo frame. Detecta perda de sequencia e pede PLI imediato.
+        // Depacketizador H.264 RTP de latencia ZERO com reordenamento leve por Access Unit:
+        // Tolera pacotes fora de ordem em rajadas grandes de 1080p/60fps sem descartar o frame
+        // nem disparar PLI/IDR desnecessario! Emite imediatamente quando o AU esta contiguo e M=1.
         class ZeroLatencyH264Depacketizer {
         public:
             void Reset() {
                 std::lock_guard<std::mutex> lock(m_mutex);
-                m_has_seq = false;
-                m_last_seq = 0;
-                m_cur_ts = 0;
                 m_has_ts = false;
-                m_corrupted = false;
-                m_in_fua = false;
-                m_au.clear();
-                m_has_keyframe = false;
+                m_cur_ts = 0;
+                m_has_last_emitted = false;
+                m_last_emitted_seq = 0;
+                m_has_marker = false;
+                m_marker_seq = 0;
+                m_pkts.clear();
             }
 
             void ProcessRtpPacket(const uint8_t* pkt, size_t len,
@@ -63,9 +63,7 @@ namespace webrtc_pipeline {
 
                 auto* hdr = reinterpret_cast<const rtc::RtpHeader*>(pkt);
                 // Ignora pacotes RTCP se chegarem no mesmo callback (PT 200..207 no byte 1)
-                uint8_t raw_pt = pkt[1] & 0x7F;
                 if (pkt[1] >= 192 && pkt[1] <= 223) return;
-                (void)raw_pt;
 
                 size_t hdr_size = hdr->getSize() + hdr->getExtensionHeaderSize();
                 size_t pad_size = hdr->padding() ? pkt[len - 1] : 0;
@@ -73,6 +71,8 @@ namespace webrtc_pipeline {
 
                 const uint8_t* payload = pkt + hdr_size;
                 const size_t payload_len = len - hdr_size - pad_size;
+                if (payload_len == 0) return;
+
                 const uint16_t seq = hdr->seqNumber();
                 const uint32_t ts = hdr->timestamp();
                 const bool marker = hdr->marker() != 0;
@@ -85,103 +85,171 @@ namespace webrtc_pipeline {
                 {
                     std::lock_guard<std::mutex> lock(m_mutex);
 
-                    if (m_has_seq) {
-                        uint16_t diff = static_cast<uint16_t>(seq - m_last_seq);
-                        if (diff == 0 || diff > 32768) {
-                            // Pacote duplicado ou antigo fora de ordem -> ignora
+                    if (m_has_ts && ts != m_cur_ts) {
+                        // Descarta pacotes atrasados de frames mais antigos (comparacao modular 32-bit)
+                        if (static_cast<int32_t>(ts - m_cur_ts) < 0) {
                             return;
                         }
-                        if (diff > 1) {
-                            // Perda detectada! Marca frame atual como corrompido e pede PLI
-                            m_corrupted = true;
-                            m_au.clear();
-                            m_in_fua = false;
+                        // Novo frame chegou: se o anterior ficou incompleto, registra perda real
+                        if (!m_pkts.empty()) {
                             trigger_loss = true;
+                            m_pkts.clear();
                         }
-                    }
-                    m_last_seq = seq;
-                    m_has_seq = true;
-
-                    // Se mudou o timestamp antes de ver Marker, limpa o buffer incompleto anterior
-                    if (m_has_ts && ts != m_cur_ts) {
-                        if (!m_au.empty()) {
-                            m_au.clear();
-                            m_in_fua = false;
-                            m_corrupted = true;
-                            trigger_loss = true;
-                        }
-                    }
-                    if (!m_has_ts || ts != m_cur_ts) {
+                        m_has_marker = false;
                         m_cur_ts = ts;
+                    } else if (!m_has_ts) {
                         m_has_ts = true;
-                        // Um novo frame pode se recuperar se for keyframe (SPS/IDR)
-                        m_corrupted = false;
-                        m_has_keyframe = false;
+                        m_cur_ts = ts;
+                        m_has_marker = false;
+                        m_pkts.clear();
                     }
 
-                    if (!m_corrupted && payload_len >= 1) {
-                        uint8_t nal_hdr = payload[0];
-                        uint8_t nal_type = nal_hdr & 0x1F;
-
-                        if (nal_type >= 1 && nal_type <= 23) {
-                            // Single NAL Unit
-                            AppendStartCode(m_au);
-                            m_au.insert(m_au.end(), payload, payload + payload_len);
-                            if (nal_type == 5 || nal_type == 7) m_has_keyframe = true;
-                            m_in_fua = false;
-                        } else if (nal_type == 24) {
-                            // STAP-A (multiplos NALs agregados, ex: SPS + PPS)
-                            size_t off = 1;
-                            while (off + 2 <= payload_len) {
-                                uint16_t nalu_len = (static_cast<uint16_t>(payload[off]) << 8) | payload[off + 1];
-                                off += 2;
-                                if (off + nalu_len > payload_len) {
-                                    m_corrupted = true;
-                                    break;
-                                }
-                                if (nalu_len > 0) {
-                                    uint8_t sub_type = payload[off] & 0x1F;
-                                    if (sub_type == 5 || sub_type == 7) m_has_keyframe = true;
-                                    AppendStartCode(m_au);
-                                    m_au.insert(m_au.end(), payload + off, payload + off + nalu_len);
-                                }
-                                off += nalu_len;
-                            }
-                            m_in_fua = false;
-                        } else if (nal_type == 28 && payload_len >= 2) {
-                            // FU-A (NAL fragmentado)
-                            uint8_t fu_hdr = payload[1];
-                            bool start_bit = (fu_hdr & 0x80) != 0;
-                            bool end_bit = (fu_hdr & 0x40) != 0;
-                            uint8_t orig_type = fu_hdr & 0x1F;
-
-                            if (start_bit) {
-                                AppendStartCode(m_au);
-                                uint8_t reconstructed_hdr = (nal_hdr & 0xE0) | orig_type;
-                                m_au.push_back(reconstructed_hdr);
-                                m_au.insert(m_au.end(), payload + 2, payload + payload_len);
-                                m_in_fua = !end_bit;
-                                if (orig_type == 5 || orig_type == 7) m_has_keyframe = true;
-                            } else if (m_in_fua) {
-                                m_au.insert(m_au.end(), payload + 2, payload + payload_len);
-                                if (end_bit) m_in_fua = false;
-                            } else {
-                                m_corrupted = true;
-                                trigger_loss = true;
-                            }
+                    // Guarda payload indexado por distancia relativa ao primeiro seq (ou seq direto)
+                    if (m_pkts.size() < 2048) {
+                        auto it = m_pkts.find(seq);
+                        if (it == m_pkts.end()) {
+                            m_pkts.emplace(seq, std::vector<uint8_t>(payload, payload + payload_len));
                         }
                     }
-
                     if (marker) {
-                        if (!m_corrupted && !m_au.empty()) {
-                            completed_frame.swap(m_au);
-                            completed_ts = m_cur_ts;
-                            completed_keyframe = m_has_keyframe;
-                        } else {
-                            m_au.clear();
+                        m_has_marker = true;
+                        m_marker_seq = seq;
+                    }
+
+                    // Tenta emitir assim que temos o pacote Marker e todos os pacotes contiguos do AU
+                    if (m_has_marker && !m_pkts.empty()) {
+                        uint16_t start_seq = 0;
+                        bool can_assemble = false;
+
+                        if (m_has_last_emitted) {
+                            // O AU normalmente comeca logo apos m_last_emitted_seq
+                            uint16_t expected_start = static_cast<uint16_t>(m_last_emitted_seq + 1);
+                            uint16_t count = static_cast<uint16_t>(m_marker_seq - expected_start + 1);
+                            if (count > 0 && count <= 2048 && m_pkts.size() == count) {
+                                bool contiguous = true;
+                                for (uint16_t k = 0; k < count; ++k) {
+                                    if (m_pkts.find(static_cast<uint16_t>(expected_start + k)) == m_pkts.end()) {
+                                        contiguous = false;
+                                        break;
+                                    }
+                                }
+                                if (contiguous) {
+                                    start_seq = expected_start;
+                                    can_assemble = true;
+                                }
+                            }
                         }
-                        m_in_fua = false;
-                        m_has_keyframe = false;
+
+                        // Caso inicial (1o frame) ou apos salto de seq por perda anterior:
+                        // verifica se todos os pacotes recebidos formam bloco contiguo ate m_marker_seq
+                        if (!can_assemble) {
+                            uint16_t min_seq = m_marker_seq;
+                            uint16_t max_dist = 0;
+                            for (const auto& kv : m_pkts) {
+                                uint16_t dist = static_cast<uint16_t>(m_marker_seq - kv.first);
+                                if (dist < 2048 && dist > max_dist) {
+                                    max_dist = dist;
+                                    min_seq = kv.first;
+                                }
+                            }
+                            uint16_t count = static_cast<uint16_t>(max_dist + 1);
+                            if (count == m_pkts.size()) {
+                                bool contiguous = true;
+                                for (uint16_t k = 0; k < count; ++k) {
+                                    if (m_pkts.find(static_cast<uint16_t>(min_seq + k)) == m_pkts.end()) {
+                                        contiguous = false;
+                                        break;
+                                    }
+                                }
+                                // Se o primeiro pacote e um inicio valido de NAL (Single, STAP-A ou FU-A com Start=1)
+                                if (contiguous) {
+                                    const auto& first_p = m_pkts.at(min_seq);
+                                    bool valid_start = false;
+                                    if (!first_p.empty()) {
+                                        uint8_t nt = first_p[0] & 0x1F;
+                                        if ((nt >= 1 && nt <= 24) || (nt == 28 && first_p.size() >= 2 && (first_p[1] & 0x80) != 0)) {
+                                            valid_start = true;
+                                        }
+                                    }
+                                    if (valid_start) {
+                                        // Se houve gap desde o frame anterior, sinaliza perda apenas se nao for keyframe
+                                        if (m_has_last_emitted && min_seq != static_cast<uint16_t>(m_last_emitted_seq + 1)) {
+                                            trigger_loss = true;
+                                        }
+                                        start_seq = min_seq;
+                                        can_assemble = true;
+                                    }
+                                }
+                            }
+                        }
+
+                        if (can_assemble) {
+                            uint16_t count = static_cast<uint16_t>(m_marker_seq - start_seq + 1);
+                            bool corrupted = false;
+                            bool in_fua = false;
+                            bool has_kf = false;
+                            completed_frame.reserve(count * 1200);
+
+                            for (uint16_t k = 0; k < count && !corrupted; ++k) {
+                                const auto& p = m_pkts.at(static_cast<uint16_t>(start_seq + k));
+                                if (p.empty()) continue;
+                                uint8_t nal_hdr = p[0];
+                                uint8_t nal_type = nal_hdr & 0x1F;
+
+                                if (nal_type >= 1 && nal_type <= 23) {
+                                    AppendStartCode(completed_frame);
+                                    completed_frame.insert(completed_frame.end(), p.begin(), p.end());
+                                    if (nal_type == 5 || nal_type == 7) has_kf = true;
+                                    in_fua = false;
+                                } else if (nal_type == 24) {
+                                    size_t off = 1;
+                                    while (off + 2 <= p.size()) {
+                                        uint16_t nalu_len = (static_cast<uint16_t>(p[off]) << 8) | p[off + 1];
+                                        off += 2;
+                                        if (off + nalu_len > p.size()) { corrupted = true; break; }
+                                        if (nalu_len > 0) {
+                                            uint8_t sub_type = p[off] & 0x1F;
+                                            if (sub_type == 5 || sub_type == 7) has_kf = true;
+                                            AppendStartCode(completed_frame);
+                                            completed_frame.insert(completed_frame.end(), p.begin() + off, p.begin() + off + nalu_len);
+                                        }
+                                        off += nalu_len;
+                                    }
+                                    in_fua = false;
+                                } else if (nal_type == 28 && p.size() >= 2) {
+                                    uint8_t fu_hdr = p[1];
+                                    bool start_bit = (fu_hdr & 0x80) != 0;
+                                    bool end_bit = (fu_hdr & 0x40) != 0;
+                                    uint8_t orig_type = fu_hdr & 0x1F;
+                                    if (start_bit) {
+                                        AppendStartCode(completed_frame);
+                                        completed_frame.push_back((nal_hdr & 0xE0) | orig_type);
+                                        completed_frame.insert(completed_frame.end(), p.begin() + 2, p.end());
+                                        in_fua = !end_bit;
+                                        if (orig_type == 5 || orig_type == 7) has_kf = true;
+                                    } else if (in_fua) {
+                                        completed_frame.insert(completed_frame.end(), p.begin() + 2, p.end());
+                                        if (end_bit) in_fua = false;
+                                    } else {
+                                        corrupted = true;
+                                    }
+                                }
+                            }
+
+                            m_last_emitted_seq = m_marker_seq;
+                            m_has_last_emitted = true;
+                            m_pkts.clear();
+                            m_has_marker = false;
+
+                            if (corrupted || completed_frame.empty()) {
+                                completed_frame.clear();
+                                trigger_loss = true;
+                            } else {
+                                completed_ts = m_cur_ts;
+                                completed_keyframe = has_kf;
+                                if (has_kf) trigger_loss = false; // Ja se recuperou com IDR!
+                            }
+                        }
                     }
                 }
 
@@ -200,14 +268,13 @@ namespace webrtc_pipeline {
             }
 
             std::mutex m_mutex;
-            bool m_has_seq = false;
-            uint16_t m_last_seq = 0;
             bool m_has_ts = false;
             uint32_t m_cur_ts = 0;
-            bool m_corrupted = false;
-            bool m_in_fua = false;
-            bool m_has_keyframe = false;
-            std::vector<uint8_t> m_au;
+            bool m_has_last_emitted = false;
+            uint16_t m_last_emitted_seq = 0;
+            bool m_has_marker = false;
+            uint16_t m_marker_seq = 0;
+            std::map<uint16_t, std::vector<uint8_t>> m_pkts;
         };
 
         ZeroLatencyH264Depacketizer g_depacketizer;
@@ -245,6 +312,8 @@ namespace webrtc_pipeline {
             config.iceServers.emplace_back(stun_server);
         }
         config.disableAutoNegotiation = true;
+        config.mtu = 1200;
+        config.maxMessageSize = 262144;
 
         auto pc = std::make_shared<rtc::PeerConnection>(config);
         std::weak_ptr<rtc::PeerConnection> weak_pc = pc;
