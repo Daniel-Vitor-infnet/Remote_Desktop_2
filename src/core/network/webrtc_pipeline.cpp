@@ -22,6 +22,7 @@ namespace webrtc_pipeline {
         std::mutex g_state_mutex;
         std::shared_ptr<rtc::PeerConnection> g_pc;
         std::shared_ptr<rtc::DataChannel> g_data_channel;
+        std::shared_ptr<rtc::DataChannel> g_file_channel;
         std::shared_ptr<rtc::Track> g_video_track;
         std::shared_ptr<rtc::RtpPacketizationConfig> g_rtp_config;
         std::shared_ptr<rtc::RtcpSrReporter> g_sr_reporter;
@@ -30,6 +31,8 @@ namespace webrtc_pipeline {
         std::function<void()> g_on_keyframe_req_cb;
         std::function<void()> g_on_video_open_cb;
         std::function<void(const std::string&)> g_on_data_cb;
+        std::function<void(const std::string&)> g_on_file_text_cb;
+        std::function<void(const uint8_t*, size_t)> g_on_file_bin_cb;
         std::function<void(const std::string&)> g_on_signaling_cb;
         std::function<void()> g_on_connected_cb;
         std::function<void()> g_on_disconnected_cb;
@@ -244,8 +247,17 @@ namespace webrtc_pipeline {
         config.disableAutoNegotiation = true;
 
         auto pc = std::make_shared<rtc::PeerConnection>(config);
+        std::weak_ptr<rtc::PeerConnection> weak_pc = pc;
 
-        pc->onStateChange([](rtc::PeerConnection::State state) {
+        auto is_current_pc = [weak_pc]() -> bool {
+            auto locked = weak_pc.lock();
+            if (!locked) return false;
+            std::lock_guard<std::mutex> lock(g_state_mutex);
+            return g_pc == locked;
+        };
+
+        pc->onStateChange([is_current_pc](rtc::PeerConnection::State state) {
+            if (!is_current_pc()) return;
             std::cout << "[WEBRTC] Estado P2P: " << state << std::endl;
             if (state == rtc::PeerConnection::State::Connected) {
                 std::cout << ">>> [WEBRTC] TUNEL UDP/SRTP P2P ESTABELECIDO! <<<" << std::endl;
@@ -267,7 +279,8 @@ namespace webrtc_pipeline {
             }
         });
 
-        pc->onLocalDescription([](rtc::Description description) {
+        pc->onLocalDescription([is_current_pc](rtc::Description description) {
+            if (!is_current_pc()) return;
             json msg = { {"type", description.typeString()}, {"sdp", std::string(description)} };
             std::function<void(const std::string&)> cb;
             {
@@ -277,7 +290,8 @@ namespace webrtc_pipeline {
             if (cb) cb(msg.dump());
         });
 
-        pc->onLocalCandidate([](rtc::Candidate candidate) {
+        pc->onLocalCandidate([is_current_pc](rtc::Candidate candidate) {
+            if (!is_current_pc()) return;
             json msg = { {"type", "candidate"}, {"candidate", std::string(candidate)}, {"mid", candidate.mid()} };
             std::function<void(const std::string&)> cb;
             {
@@ -339,14 +353,37 @@ namespace webrtc_pipeline {
                 }
             });
 
+            // 3. Canal dedicado de Transferencia de Arquivos (QoS separado do input e do video)
+            auto fc = pc->createDataChannel("file_channel", dc_init);
+            fc->onMessage([](std::variant<rtc::binary, std::string> msg) {
+                if (std::holds_alternative<std::string>(msg)) {
+                    std::function<void(const std::string&)> cb;
+                    {
+                        std::lock_guard<std::mutex> lock(g_state_mutex);
+                        cb = g_on_file_text_cb;
+                    }
+                    if (cb) cb(std::get<std::string>(msg));
+                } else if (std::holds_alternative<rtc::binary>(msg)) {
+                    std::function<void(const uint8_t*, size_t)> cb;
+                    {
+                        std::lock_guard<std::mutex> lock(g_state_mutex);
+                        cb = g_on_file_bin_cb;
+                    }
+                    const auto& bin = std::get<rtc::binary>(msg);
+                    if (cb) cb(reinterpret_cast<const uint8_t*>(bin.data()), bin.size());
+                }
+            });
+
             std::lock_guard<std::mutex> lock(g_state_mutex);
             g_pc = pc;
             g_video_track = track;
             g_data_channel = dc;
+            g_file_channel = fc;
         } else {
             std::cout << "[WEBRTC] Papel: HOST. Aguardando Track SRTP e input_channel do Admin..." << std::endl;
 
-            pc->onTrack([](std::shared_ptr<rtc::Track> track) {
+            pc->onTrack([is_current_pc](std::shared_ptr<rtc::Track> track) {
+                if (!is_current_pc()) return;
                 std::cout << "[WEBRTC] Track recebida pelo HOST (mid=" << track->mid() << ")" << std::endl;
 
                 auto desc = track->description();
@@ -362,7 +399,8 @@ namespace webrtc_pipeline {
                 );
                 auto sr_reporter = std::make_shared<rtc::RtcpSrReporter>(rtp_cfg);
                 auto nack_responder = std::make_shared<rtc::RtcpNackResponder>(512);
-                auto pli_handler = std::make_shared<rtc::PliHandler>([]() {
+                auto pli_handler = std::make_shared<rtc::PliHandler>([is_current_pc]() {
+                    if (!is_current_pc()) return;
                     std::function<void()> cb;
                     {
                         std::lock_guard<std::mutex> lock(g_state_mutex);
@@ -383,7 +421,8 @@ namespace webrtc_pipeline {
                     g_sr_reporter = sr_reporter;
                 }
 
-                auto fire_open = []() {
+                auto fire_open = [is_current_pc]() {
+                    if (!is_current_pc()) return;
                     std::cout << "[WEBRTC] Track SRTP de video aberta (HOST)." << std::endl;
                     std::function<void()> cb;
                     {
@@ -399,14 +438,16 @@ namespace webrtc_pipeline {
                 }
             });
 
-            pc->onDataChannel([](std::shared_ptr<rtc::DataChannel> dc) {
+            pc->onDataChannel([is_current_pc](std::shared_ptr<rtc::DataChannel> dc) {
+                if (!is_current_pc()) return;
                 std::cout << "[WEBRTC] Canal recebido pelo HOST: " << dc->label() << std::endl;
                 if (dc->label() == "input_channel") {
                     {
                         std::lock_guard<std::mutex> lock(g_state_mutex);
                         g_data_channel = dc;
                     }
-                    dc->onMessage([](std::variant<rtc::binary, std::string> msg) {
+                    dc->onMessage([is_current_pc](std::variant<rtc::binary, std::string> msg) {
+                        if (!is_current_pc()) return;
                         if (std::holds_alternative<std::string>(msg)) {
                             std::function<void(const std::string&)> cb;
                             {
@@ -414,6 +455,30 @@ namespace webrtc_pipeline {
                                 cb = g_on_data_cb;
                             }
                             if (cb) cb(std::get<std::string>(msg));
+                        }
+                    });
+                } else if (dc->label() == "file_channel") {
+                    {
+                        std::lock_guard<std::mutex> lock(g_state_mutex);
+                        g_file_channel = dc;
+                    }
+                    dc->onMessage([is_current_pc](std::variant<rtc::binary, std::string> msg) {
+                        if (!is_current_pc()) return;
+                        if (std::holds_alternative<std::string>(msg)) {
+                            std::function<void(const std::string&)> cb;
+                            {
+                                std::lock_guard<std::mutex> lock(g_state_mutex);
+                                cb = g_on_file_text_cb;
+                            }
+                            if (cb) cb(std::get<std::string>(msg));
+                        } else if (std::holds_alternative<rtc::binary>(msg)) {
+                            std::function<void(const uint8_t*, size_t)> cb;
+                            {
+                                std::lock_guard<std::mutex> lock(g_state_mutex);
+                                cb = g_on_file_bin_cb;
+                            }
+                            const auto& bin = std::get<rtc::binary>(msg);
+                            if (cb) cb(reinterpret_cast<const uint8_t*>(bin.data()), bin.size());
                         }
                     });
                 }
@@ -455,6 +520,14 @@ namespace webrtc_pipeline {
         std::lock_guard<std::mutex> lock(g_state_mutex);
         g_on_data_cb = std::move(callback);
     }
+    void SetOnFileTextReceived(std::function<void(const std::string&)> callback) {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        g_on_file_text_cb = std::move(callback);
+    }
+    void SetOnFileBinaryReceived(std::function<void(const uint8_t*, size_t)> callback) {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        g_on_file_bin_cb = std::move(callback);
+    }
     void SetOnSignalingMessage(std::function<void(const std::string&)> callback) {
         std::lock_guard<std::mutex> lock(g_state_mutex);
         g_on_signaling_cb = std::move(callback);
@@ -476,6 +549,17 @@ namespace webrtc_pipeline {
     bool IsDataChannelOpen() {
         std::lock_guard<std::mutex> lock(g_state_mutex);
         return g_data_channel && g_data_channel->isOpen();
+    }
+
+    bool IsFileChannelOpen() {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        return g_file_channel && g_file_channel->isOpen();
+    }
+
+    size_t GetFileBufferedAmount() {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        if (g_file_channel && g_file_channel->isOpen()) return g_file_channel->bufferedAmount();
+        return 0;
     }
 
     bool SendVideoFrame(const uint8_t* annexb_data, size_t size, uint64_t timestamp_us) {
@@ -535,6 +619,33 @@ namespace webrtc_pipeline {
         }
     }
 
+    bool SendFileText(const std::string& json_data) {
+        std::shared_ptr<rtc::DataChannel> fc;
+        {
+            std::lock_guard<std::mutex> lock(g_state_mutex);
+            fc = g_file_channel;
+        }
+        if (fc && fc->isOpen()) {
+            try { return fc->send(json_data); } catch (...) {}
+        }
+        return false;
+    }
+
+    bool SendFileBinary(const uint8_t* data, size_t size) {
+        if (!data || size == 0) return false;
+        std::shared_ptr<rtc::DataChannel> fc;
+        {
+            std::lock_guard<std::mutex> lock(g_state_mutex);
+            fc = g_file_channel;
+        }
+        if (fc && fc->isOpen()) {
+            try {
+                return fc->send(reinterpret_cast<const std::byte*>(data), size);
+            } catch (...) {}
+        }
+        return false;
+    }
+
     void ProcessSignalingMessage(const std::string& message) {
         std::shared_ptr<rtc::PeerConnection> pc;
         Role role;
@@ -570,16 +681,19 @@ namespace webrtc_pipeline {
         std::shared_ptr<rtc::PeerConnection> pc;
         std::shared_ptr<rtc::Track> track;
         std::shared_ptr<rtc::DataChannel> dc;
+        std::shared_ptr<rtc::DataChannel> fc;
         {
             std::lock_guard<std::mutex> lock(g_state_mutex);
             pc.swap(g_pc);
             track.swap(g_video_track);
             dc.swap(g_data_channel);
+            fc.swap(g_file_channel);
             g_rtp_config.reset();
             g_sr_reporter.reset();
         }
         if (track) { try { track->close(); } catch (...) {} }
         if (dc) { try { dc->close(); } catch (...) {} }
+        if (fc) { try { fc->close(); } catch (...) {} }
         if (pc) { try { pc->close(); } catch (...) {} }
         g_depacketizer.Reset();
     }

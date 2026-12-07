@@ -41,6 +41,8 @@ extern "C" {
 #include <imgui_impl_dx11.h>
 
 #include "../core/network/webrtc_pipeline.hpp"
+#include "../core/network/signaling_server.hpp"
+#include "file_manager_ui.hpp"
 
 // Shaders HLSL pre-compilados (SM 4.0) - Catmull-Rom Y/U/V + CAS + BT.709 Full/Limited + 4:4:4/4:2:0
 #include "shaders/vs_quad_bc.h"
@@ -107,14 +109,14 @@ namespace {
         float chromaTexelH;
     };
 
-    // Estado geral do App
     HWND g_hWnd = nullptr;
+    HHOOK g_kbdHook = nullptr;
     std::atomic<bool> g_running{ true };
     std::atomic<AppState> g_app_state{ AppState::DASHBOARD };
     std::atomic<bool> g_reset_decoder{ false };
     DashboardTab g_active_tab = DashboardTab::ONLINE;
 
-    // DirectX 11 (exclusivo da thread principal)
+    // DirectX 11
     ID3D11Device* g_pDevice = nullptr;
     ID3D11DeviceContext* g_pContext = nullptr;
     IDXGISwapChain* g_pSwapChain = nullptr;
@@ -137,24 +139,31 @@ namespace {
     bool g_resize_pending = false;
     UINT g_pendingW = 1380, g_pendingH = 840;
 
-    // Fontes ImGui
     ImFont* g_fontRegular = nullptr;
     ImFont* g_fontTitle = nullptr;
     ImFont* g_fontSmall = nullptr;
 
-    // Controles visuais e de cursor (0 ms de peso!)
-    bool g_scale_1to1 = false;       // F9
-    bool g_sharpen_enabled = true;   // F10
-    bool g_bicubic_enabled = true;   // Catmull-Rom 5-tap em Y/U/V
-    bool g_isFullscreen = false;     // F11
+    // Controles visuais e de teclado
+    bool g_scale_1to1 = false;          // F9
+    bool g_sharpen_enabled = true;      // F10
+    bool g_bicubic_enabled = true;
+    bool g_isFullscreen = false;        // F11
+    bool g_capture_sys_keys = true;     // Captura Alt+Tab, Win, Ctrl+Esc, Alt+F4, PrintScreen!
     bool g_mouse_over_video = false;
     WINDOWPLACEMENT g_prevPlacement = { sizeof(g_prevPlacement) };
     RECT g_targetRect = { 0, 46, 1380, 840 };
-    int g_quality_idx = 0; // 0 = Ultra 4:4:4, 1 = Alta 4:2:0, 2 = Leve
+    int g_quality_idx = 0; // 0 = Game 60 FPS, 1 = Ultra 4:4:4, 2 = Alta 4:2:0, 3 = Batata (Leve)
 
-    // Forma do cursor sincronizada do Host (cursor local nativo -> 0.0 ms de lag!)
+    // Forma do cursor sincronizada
     std::mutex g_cursor_mutex;
     std::string g_remote_cursor_shape = "arrow";
+
+    // Gerenciador de Arquivos (Local <-> Remoto)
+    admin_files::AdminFileManager g_file_mgr;
+
+    // Servidor Embutido (porta local)
+    int g_local_srv_port = 9314;
+    std::vector<std::string> g_local_ips;
 
     // Fila Rede -> Decode
     std::mutex g_enc_mutex;
@@ -184,6 +193,7 @@ namespace {
     std::string g_connected_pin;
     std::string g_connected_name;
     std::string g_status_banner;
+    std::string g_host_status_msg;
 
     // Rede / Sinalizacao
     ix::WebSocket g_webSocket;
@@ -193,6 +203,7 @@ namespace {
     std::string g_cli_pin;
     bool g_cli_list_only = false;
     bool g_keep_console = false;
+    bool g_cli_start_server = false;
 
     std::mutex g_ws_mutex;
     std::condition_variable g_ws_cv;
@@ -227,16 +238,13 @@ void AtivarDpiAwarenessCompativel() {
 
 void AtivarBarraTituloEscuraWin11(HWND hwnd) {
     BOOL dark = TRUE;
-    // 20 = DWMWA_USE_IMMERSIVE_DARK_MODE (Win 10 2004+ / Win 11), fallback 19
     if (FAILED(DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark)))) {
         DwmSetWindowAttribute(hwnd, 19, &dark, sizeof(dark));
     }
 }
 
 std::string FormatarPinBonito(const std::string& pin) {
-    if (pin.size() == 9) {
-        return pin.substr(0, 3) + " " + pin.substr(3, 3) + " " + pin.substr(6, 3);
-    }
+    if (pin.size() == 9) return pin.substr(0, 3) + " " + pin.substr(3, 3) + " " + pin.substr(6, 3);
     return pin;
 }
 
@@ -265,10 +273,8 @@ void SalvarContatos() {
         json arr = json::array();
         for (const auto& kv : g_contacts) {
             arr.push_back({
-                {"id", kv.second.id},
-                {"alias", kv.second.alias},
-                {"last_pc_name", kv.second.last_pc_name},
-                {"last_ip", kv.second.last_ip}
+                {"id", kv.second.id}, {"alias", kv.second.alias},
+                {"last_pc_name", kv.second.last_pc_name}, {"last_ip", kv.second.last_ip}
             });
         }
         std::ofstream f(path);
@@ -289,6 +295,7 @@ void CarregarConfiguracao(int argc, char* argv[]) {
                 auto& net = cfg.at("remote_noob_config").at("network");
                 std::string ip = net.value("signaling_server_ip", "192.168.20.110");
                 int port = net.value("signaling_server_port", 9314);
+                g_local_srv_port = port;
                 g_server_url = "ws://" + ip + ":" + std::to_string(port);
                 break;
             } catch (...) {}
@@ -299,8 +306,10 @@ void CarregarConfiguracao(int argc, char* argv[]) {
         std::string arg = argv[i];
         if (arg == "--server" && i + 1 < argc) g_server_url = argv[++i];
         else if (arg == "--pin" && i + 1 < argc) g_cli_pin = argv[++i];
+        else if (arg == "--port" && i + 1 < argc) g_local_srv_port = std::stoi(argv[++i]);
         else if (arg == "--list") g_cli_list_only = true;
         else if (arg == "--console") g_keep_console = true;
+        else if (arg == "--start-server") g_cli_start_server = true;
     }
     strncpy_s(g_server_input, g_server_url.c_str(), sizeof(g_server_input) - 1);
 }
@@ -311,9 +320,39 @@ void PedirListaHosts() {
     }
 }
 
+void ReconectarWebSocketPara(const std::string& url) {
+    g_server_url = url;
+    strncpy_s(g_server_input, g_server_url.c_str(), sizeof(g_server_input) - 1);
+    g_webSocket.stop();
+    g_webSocket.setUrl(g_server_url);
+    g_webSocket.start();
+}
+
+void LigarDesligarServidorEmbutido() {
+    if (signaling_server::IsRunning()) {
+        signaling_server::Stop();
+        std::lock_guard<std::mutex> lock(g_info_mutex);
+        g_status_banner = "Servidor embutido desligado.";
+    } else {
+        if (signaling_server::Start(g_local_srv_port)) {
+            g_local_ips = signaling_server::GetLocalIPv4Addresses();
+            std::string localUrl = "ws://127.0.0.1:" + std::to_string(g_local_srv_port);
+            ReconectarWebSocketPara(localUrl);
+            std::lock_guard<std::mutex> lock(g_info_mutex);
+            g_status_banner = "Servidor local ativo na porta " + std::to_string(g_local_srv_port) + "!";
+        } else {
+            std::lock_guard<std::mutex> lock(g_info_mutex);
+            g_status_banner = "Erro ao abrir porta " + std::to_string(g_local_srv_port) + " (verifique se server.py ja esta rodando).";
+        }
+    }
+}
+
 void EnviarQualidadeAoHost(int idx) {
     g_quality_idx = idx;
-    const char* mode = (idx == 0) ? "ultra_444" : (idx == 1 ? "high" : "balanced");
+    const char* mode = "game_60";
+    if (idx == 1) mode = "ultra_444";
+    else if (idx == 2) mode = "high";
+    else if (idx == 3) mode = "potato";
     webrtc_pipeline::SendDataMessage(json({ {"action", "set_quality"}, {"mode", mode} }).dump());
 }
 
@@ -321,10 +360,27 @@ void EnviarResolucaoAoHost(int w, int h) {
     webrtc_pipeline::SendDataMessage(json({ {"action", "set_resolution"}, {"width", w}, {"height", h} }).dump());
 }
 
+void EnviarTeclaRemota(int vk, int scan, bool extended, bool down) {
+    webrtc_pipeline::SendDataMessage(json({
+        {"action", "key_event"},
+        {"vk", vk},
+        {"scan", scan},
+        {"extended", extended},
+        {"down", down}
+    }).dump());
+}
+
+void EnviarComboTeclas(const std::vector<std::pair<int, bool>>& teclas) {
+    for (const auto& t : teclas) EnviarTeclaRemota(t.first, 0, t.second, true);
+    Sleep(20);
+    for (auto it = teclas.rbegin(); it != teclas.rend(); ++it) EnviarTeclaRemota(it->first, 0, it->second, false);
+}
+
 void ConectarAoHost(const std::string& pin, const std::string& display_name = "") {
     if (pin.empty() || g_webSocket.getReadyState() != ix::ReadyState::Open) return;
 
     webrtc_pipeline::Shutdown();
+    g_file_mgr.ResetSession();
     {
         std::lock_guard<std::mutex> lock(g_enc_mutex);
         g_enc_queue.clear();
@@ -341,6 +397,7 @@ void ConectarAoHost(const std::string& pin, const std::string& display_name = ""
         g_host_chroma = "";
         g_host_resolutions.clear();
         g_status_banner = "";
+        g_host_status_msg = "";
     }
     {
         std::lock_guard<std::mutex> lock(g_cursor_mutex);
@@ -353,8 +410,10 @@ void ConectarAoHost(const std::string& pin, const std::string& display_name = ""
 
 void DesconectarSessaoAtual(const std::string& reason = "") {
     if (g_webSocket.getReadyState() == ix::ReadyState::Open && g_app_state != AppState::DASHBOARD) {
+        webrtc_pipeline::SendDataMessage(json({ {"action", "release_all_keys"} }).dump());
         g_webSocket.send(json({ {"type", "disconnect"} }).dump());
     }
+    g_file_mgr.ResetSession();
     webrtc_pipeline::Shutdown();
     {
         std::lock_guard<std::mutex> lock(g_enc_mutex);
@@ -366,9 +425,10 @@ void DesconectarSessaoAtual(const std::string& reason = "") {
     g_app_state = AppState::DASHBOARD;
     g_mouse_over_video = false;
 
-    if (!reason.empty()) {
+    {
         std::lock_guard<std::mutex> lock(g_info_mutex);
-        g_status_banner = reason;
+        g_host_status_msg = "";
+        if (!reason.empty()) g_status_banner = reason;
     }
     PedirListaHosts();
 }
@@ -401,19 +461,35 @@ bool PontoDentroDoVideo(int x, int y) {
            y >= g_targetRect.top && y < g_targetRect.bottom;
 }
 
+bool CalcularCoordRelativaVideo(int x, int y, float& out_x_rel, float& out_y_rel) {
+    int w = g_targetRect.right - g_targetRect.left;
+    int h = g_targetRect.bottom - g_targetRect.top;
+    if (w <= 0 || h <= 0) return false;
+    out_x_rel = std::clamp(static_cast<float>(x - g_targetRect.left) / static_cast<float>(w), 0.0f, 1.0f);
+    out_y_rel = std::clamp(static_cast<float>(y - g_targetRect.top) / static_cast<float>(h), 0.0f, 1.0f);
+    return true;
+}
+
 void EnviarComandoMouseWebRTC(int x, int y) {
     static auto last_move = std::chrono::steady_clock::now();
     auto now = std::chrono::steady_clock::now();
-    if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_move).count() < 4) return; // ~250 Hz!
+    if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_move).count() < 4) return;
     last_move = now;
 
-    int w = g_targetRect.right - g_targetRect.left;
-    int h = g_targetRect.bottom - g_targetRect.top;
-    if (w <= 0 || h <= 0) return;
-
-    float x_rel = std::clamp(static_cast<float>(x - g_targetRect.left) / static_cast<float>(w), 0.0f, 1.0f);
-    float y_rel = std::clamp(static_cast<float>(y - g_targetRect.top) / static_cast<float>(h), 0.0f, 1.0f);
+    float x_rel = 0.0f, y_rel = 0.0f;
+    if (!CalcularCoordRelativaVideo(x, y, x_rel, y_rel)) return;
     webrtc_pipeline::SendDataMessage(json({ {"action", "mouse_move"}, {"x_rel", x_rel}, {"y_rel", y_rel} }).dump());
+}
+
+void EnviarCliqueMouseWebRTC(const char* action, const char* button, int x, int y) {
+    float x_rel = 0.0f, y_rel = 0.0f;
+    if (CalcularCoordRelativaVideo(x, y, x_rel, y_rel)) {
+        webrtc_pipeline::SendDataMessage(json({
+            {"action", action}, {"button", button}, {"x_rel", x_rel}, {"y_rel", y_rel}
+        }).dump());
+    } else {
+        webrtc_pipeline::SendDataMessage(json({ {"action", action}, {"button", button} }).dump());
+    }
 }
 
 ImGuiMouseCursor MapearFormaCursorImGui(const std::string& shape) {
@@ -426,6 +502,38 @@ ImGuiMouseCursor MapearFormaCursorImGui(const std::string& shape) {
     if (shape == "sizeall")  return ImGuiMouseCursor_ResizeAll;
     if (shape == "no")       return ImGuiMouseCursor_NotAllowed;
     return ImGuiMouseCursor_Arrow;
+}
+
+// Low-Level Keyboard Hook: captura Alt+Tab, Win, Ctrl+Esc, Alt+F4, PrintScreen, Ctrl+C/V e tudo pro PC remoto!
+LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
+    if (nCode == HC_ACTION && g_capture_sys_keys && g_app_state == AppState::CONNECTED &&
+        g_hWnd && GetForegroundWindow() == g_hWnd) {
+        bool imgui_typing = (ImGui::GetCurrentContext() && ImGui::GetIO().WantTextInput);
+        if (!imgui_typing && !g_file_mgr.visible) {
+            auto* kb = reinterpret_cast<KBDLLHOOKSTRUCT*>(lParam);
+            bool down = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
+            bool up = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
+            if (down || up) {
+                int vk = static_cast<int>(kb->vkCode);
+
+                // Teclas reservadas de controle local do Admin
+                if (vk == VK_F9 || vk == VK_F10 || vk == VK_F11) {
+                    return CallNextHookEx(g_kbdHook, nCode, wParam, lParam);
+                }
+                if (vk == VK_PAUSE && down) {
+                    g_capture_sys_keys = false;
+                    webrtc_pipeline::SendDataMessage(json({ {"action", "release_all_keys"} }).dump());
+                    g_file_mgr.AddToast("Captura de teclas do sistema DESATIVADA (tecla Pause).");
+                    return 1;
+                }
+
+                bool extended = (kb->flags & LLKHF_EXTENDED) != 0;
+                EnviarTeclaRemota(vk, static_cast<int>(kb->scanCode), extended, down);
+                return 1; // Bloqueia no Windows local -> vai 100% para o PC remoto!
+            }
+        }
+    }
+    return CallNextHookEx(g_kbdHook, nCode, wParam, lParam);
 }
 
 void LiberarTexturasYUV() {
@@ -466,7 +574,6 @@ bool CriarTexturasYUV(UINT w, UINT h, UINT cw, UINT ch) {
         LiberarTexturasYUV();
         return false;
     }
-
     g_texW = w; g_texH = h; g_texCW = cw; g_texCH = ch;
     return true;
 }
@@ -474,15 +581,11 @@ bool CriarTexturasYUV(UINT w, UINT h, UINT cw, UINT ch) {
 bool RecriarRenderTarget() {
     if (g_pRTV) { g_pRTV->Release(); g_pRTV = nullptr; }
     if (!g_pSwapChain || !g_pDevice) return false;
-
     ID3D11Texture2D* pBackBuffer = nullptr;
     if (FAILED(g_pSwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&pBackBuffer))) return false;
-
     D3D11_TEXTURE2D_DESC bbDesc = {};
     pBackBuffer->GetDesc(&bbDesc);
-    g_winW = bbDesc.Width;
-    g_winH = bbDesc.Height;
-
+    g_winW = bbDesc.Width; g_winH = bbDesc.Height;
     HRESULT hr = g_pDevice->CreateRenderTargetView(pBackBuffer, nullptr, &g_pRTV);
     pBackBuffer->Release();
     return SUCCEEDED(hr);
@@ -553,7 +656,6 @@ bool InicializarD3D11(HWND hwnd) {
     pDxgiDevice->Release();
 
     if (!g_pSwapChain || !RecriarRenderTarget()) return false;
-
     if (FAILED(g_pDevice->CreateVertexShader(g_vsQuadBytecode, sizeof(g_vsQuadBytecode), nullptr, &g_pVS)) ||
         FAILED(g_pDevice->CreatePixelShader(g_psYuv420Bytecode, sizeof(g_psYuv420Bytecode), nullptr, &g_pPS))) {
         return false;
@@ -589,9 +691,7 @@ void UploadPlanoCompacto(ID3D11Texture2D* tex, const uint8_t* src, UINT w, UINT 
             std::memcpy(mapped.pData, src, static_cast<size_t>(w) * h);
         } else {
             uint8_t* dst = reinterpret_cast<uint8_t*>(mapped.pData);
-            for (UINT y = 0; y < h; ++y) {
-                std::memcpy(dst + y * mapped.RowPitch, src + static_cast<size_t>(y) * w, w);
-            }
+            for (UINT y = 0; y < h; ++y) std::memcpy(dst + y * mapped.RowPitch, src + static_cast<size_t>(y) * w, w);
         }
         g_pContext->Unmap(tex, 0);
     }
@@ -711,19 +811,27 @@ void DecodeThreadLoop() {
 
             AVFrame* srcF = frame;
             if (!is444 && !is420) {
+                // Se NVENC enviou GBRP (RGB planar 4:4:4), converte preservando YUV444P Full Range!
+                bool keep444 = (frame->format == AV_PIX_FMT_GBRP);
+                AVPixelFormat dstFmt = keep444 ? AV_PIX_FMT_YUV444P : AV_PIX_FMT_YUV420P;
                 if (!sws || sws_w != static_cast<int>(fW) || sws_h != static_cast<int>(fH) || sws_fmt != frame->format) {
                     if (sws) sws_freeContext(sws);
                     sws = sws_getContext(fW, fH, static_cast<AVPixelFormat>(frame->format),
-                                         fW, fH, AV_PIX_FMT_YUV420P, SWS_BILINEAR, nullptr, nullptr, nullptr);
+                                         fW, fH, dstFmt, SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
+                    if (sws && keep444) {
+                        const int* tbl = sws_getCoefficients(SWS_CS_ITU709);
+                        sws_setColorspaceDetails(sws, tbl, 1, tbl, 1, 0, 1 << 16, 1 << 16);
+                    }
                     av_frame_unref(convFrame);
-                    convFrame->format = AV_PIX_FMT_YUV420P;
+                    convFrame->format = dstFmt;
                     convFrame->width = fW; convFrame->height = fH;
                     av_frame_get_buffer(convFrame, 32);
                     sws_w = fW; sws_h = fH; sws_fmt = frame->format;
                 }
                 sws_scale(sws, frame->data, frame->linesize, 0, fH, convFrame->data, convFrame->linesize);
                 srcF = convFrame;
-                is420 = true;
+                is444 = keep444;
+                if (keep444) isFullRange = true;
             }
 
             UINT cW = is444 ? fW : std::max<UINT>(1, (fW + 1) / 2);
@@ -755,10 +863,9 @@ void DecodeThreadLoop() {
                 g_latest_frame.planeU.swap(uBuf);
                 g_latest_frame.planeV.swap(vBuf);
             }
-            // Acorda imediatamente o MsgWaitForMultipleObjects da thread principal (0 ms!)
             if (g_hWnd) PostMessage(g_hWnd, WM_APP + 1, 0, 0);
 
-            if (frame_seq <= 5 || frame_seq % 240 == 0) {
+            if (frame_seq <= 5 || frame_seq % 300 == 0) {
                 std::cout << "[ADMIN] Frame #" << frame_seq << " (" << fW << "x" << fH
                           << (is444 ? " 4:4:4" : " 4:2:0")
                           << (isFullRange ? " Full" : " Lim")
@@ -783,7 +890,7 @@ void BackgroundThreadLoop() {
             webrtc_pipeline::SendDataMessage(json({ {"action", "ping"}, {"ts", ts} }).dump());
         } else if (g_app_state == AppState::DASHBOARD) {
             auto now = std::chrono::steady_clock::now();
-            if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_list_tp).count() >= 2500) {
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_list_tp).count() >= 2000) {
                 PedirListaHosts();
                 last_list_tp = now;
             }
@@ -801,21 +908,20 @@ void ConfigurarTemaModernoImGui() {
     s.PopupRounding = 10.0f;
     s.ScrollbarRounding = 8.0f;
     s.GrabRounding = 8.0f;
-    s.FramePadding = ImVec2(12, 8);
-    s.ItemSpacing = ImVec2(10, 10);
-    s.WindowPadding = ImVec2(18, 16);
+    s.FramePadding = ImVec2(11, 7);
+    s.ItemSpacing = ImVec2(10, 9);
+    s.WindowPadding = ImVec2(16, 14);
     s.ChildBorderSize = 1.0f;
-    s.FrameBorderSize = 0.0f;
 
     auto& c = s.Colors;
-    c[ImGuiCol_WindowBg]         = ImVec4(0.063f, 0.071f, 0.094f, 1.00f); // #101218
-    c[ImGuiCol_ChildBg]          = ImVec4(0.094f, 0.106f, 0.141f, 1.00f); // #181B24
+    c[ImGuiCol_WindowBg]         = ImVec4(0.063f, 0.071f, 0.094f, 1.00f);
+    c[ImGuiCol_ChildBg]          = ImVec4(0.094f, 0.106f, 0.141f, 1.00f);
     c[ImGuiCol_PopupBg]          = ImVec4(0.094f, 0.106f, 0.141f, 0.98f);
     c[ImGuiCol_Border]           = ImVec4(0.180f, 0.208f, 0.275f, 0.65f);
     c[ImGuiCol_FrameBg]          = ImVec4(0.125f, 0.141f, 0.188f, 1.00f);
     c[ImGuiCol_FrameBgHovered]   = ImVec4(0.165f, 0.188f, 0.251f, 1.00f);
     c[ImGuiCol_FrameBgActive]    = ImVec4(0.200f, 0.231f, 0.310f, 1.00f);
-    c[ImGuiCol_Button]           = ImVec4(0.180f, 0.486f, 0.965f, 1.00f); // Azul vibrante
+    c[ImGuiCol_Button]           = ImVec4(0.180f, 0.486f, 0.965f, 1.00f);
     c[ImGuiCol_ButtonHovered]    = ImVec4(0.263f, 0.569f, 1.000f, 1.00f);
     c[ImGuiCol_ButtonActive]     = ImVec4(0.133f, 0.400f, 0.850f, 1.00f);
     c[ImGuiCol_Header]           = ImVec4(0.180f, 0.486f, 0.965f, 0.28f);
@@ -841,14 +947,11 @@ void DesenharIconeMonitorVetorial(ImDrawList* dl, ImVec2 pos, float sz, ImU32 co
     ImVec2 p2 = ImVec2(pos.x + sz, pos.y + sz * 0.72f);
     dl->AddRectFilled(p1, p2, IM_COL32(22, 28, 42, 255), 5.0f);
     dl->AddRect(p1, p2, colAccent, 5.0f, 0, 2.0f);
-    // Tela interna
     dl->AddRectFilled(ImVec2(p1.x + 4, p1.y + 4), ImVec2(p2.x - 4, p2.y - 4),
                       online ? IM_COL32(36, 94, 184, 140) : IM_COL32(55, 62, 78, 120), 3.0f);
-    // Base do monitor
     float cx = (p1.x + p2.x) * 0.5f;
     dl->AddLine(ImVec2(cx, p2.y), ImVec2(cx, pos.y + sz * 0.90f), colAccent, 2.5f);
     dl->AddLine(ImVec2(cx - sz * 0.22f, pos.y + sz * 0.92f), ImVec2(cx + sz * 0.22f, pos.y + sz * 0.92f), colAccent, 2.5f);
-    // Ponto de status
     dl->AddCircleFilled(ImVec2(p2.x - 2, p1.y + 2), 4.5f,
                         online ? IM_COL32(52, 224, 118, 255) : IM_COL32(120, 130, 150, 255));
 }
@@ -869,7 +972,7 @@ void DesenharDashboardModernoImGui() {
         hosts_copy = g_online_hosts;
     }
 
-    const float sidebarW = 248.0f;
+    const float sidebarW = 264.0f;
 
     // =================== SIDEBAR ESQUERDA ===================
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.075f, 0.086f, 0.114f, 1.0f));
@@ -877,7 +980,6 @@ void DesenharDashboardModernoImGui() {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16, 18));
     ImGui::BeginChild("##Sidebar", ImVec2(sidebarW, static_cast<float>(g_winH)), true);
 
-    // Logo vetorial + Marca
     {
         ImDrawList* dl = ImGui::GetWindowDrawList();
         ImVec2 p = ImGui::GetCursorScreenPos();
@@ -893,7 +995,7 @@ void DesenharDashboardModernoImGui() {
         if (g_fontTitle) ImGui::PopFont();
         ImGui::SetCursorPos(ImVec2(62, 38));
         if (g_fontSmall) ImGui::PushFont(g_fontSmall);
-        ImGui::TextColored(ImVec4(0.35f, 0.72f, 1.0f, 1.0f), "PRO ENGINE v3 • 4:4:4");
+        ImGui::TextColored(ImVec4(0.35f, 0.72f, 1.0f, 1.0f), "PRO ENGINE v4 | 60 FPS");
         if (g_fontSmall) ImGui::PopFont();
     }
 
@@ -907,13 +1009,10 @@ void DesenharDashboardModernoImGui() {
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.180f, 0.486f, 0.965f, 0.16f));
         ImGui::PushStyleColor(ImGuiCol_Text, active ? ImVec4(0.45f, 0.80f, 1.0f, 1.0f) : ImVec4(0.80f, 0.84f, 0.90f, 1.0f));
         ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.05f, 0.5f));
-
         char full[96];
-        if (badgeCount >= 0) snprintf(full, sizeof(full), "%s   (%d)", label, badgeCount);
+        if (badgeCount >= 0) snprintf(full, sizeof(full), "%s  (%d)", label, badgeCount);
         else snprintf(full, sizeof(full), "%s", label);
-
         if (ImGui::Button(full, ImVec2(-1, 40))) g_active_tab = tab;
-
         ImGui::PopStyleVar();
         ImGui::PopStyleColor(3);
     };
@@ -922,8 +1021,8 @@ void DesenharDashboardModernoImGui() {
     NavButton("Contatos Salvos", static_cast<int>(g_contacts.size()), DashboardTab::CONTACTS);
     NavButton("Conexao por PIN", -1, DashboardTab::MANUAL);
 
-    // Rodape da Sidebar: Card de Status do Servidor
-    float footerH = 148.0f;
+    // Rodape da Sidebar: Servidor Embutido (Ligar / Desligar) + Conexao WebSocket
+    float footerH = 240.0f;
     float curY = ImGui::GetCursorPosY();
     float targetY = static_cast<float>(g_winH) - footerH - 18.0f;
     if (targetY > curY) ImGui::SetCursorPosY(targetY);
@@ -933,21 +1032,41 @@ void DesenharDashboardModernoImGui() {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12, 10));
     ImGui::BeginChild("##ServerCard", ImVec2(-1, footerH), true);
 
-    if (ws_online) ImGui::TextColored(ImVec4(0.24f, 0.90f, 0.48f, 1.0f), "● Servidor Online");
-    else           ImGui::TextColored(ImVec4(0.95f, 0.34f, 0.34f, 1.0f), "● Servidor Offline");
+    bool srvOn = signaling_server::IsRunning();
+    ImGui::TextDisabled("SERVIDOR EMBUTIDO (SEM PYTHON)");
+    if (srvOn) {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.20f, 0.22f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.88f, 0.26f, 0.28f, 1.0f));
+        if (ImGui::Button("Desligar Servidor Local", ImVec2(-1, 34))) LigarDesligarServidorEmbutido();
+        ImGui::PopStyleColor(2);
+        if (g_fontSmall) ImGui::PushFont(g_fontSmall);
+        std::string ipTxt = g_local_ips.empty() ? "127.0.0.1" : g_local_ips[0];
+        ImGui::TextColored(ImVec4(0.24f, 0.90f, 0.48f, 1.0f), "[ON] %s:%d", ipTxt.c_str(), g_local_srv_port);
+        if (g_fontSmall) ImGui::PopFont();
+    } else {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.62f, 0.34f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.18f, 0.74f, 0.40f, 1.0f));
+        if (ImGui::Button("Ligar Servidor Local", ImVec2(-1, 34))) LigarDesligarServidorEmbutido();
+        ImGui::PopStyleColor(2);
+        if (g_fontSmall) ImGui::PushFont(g_fontSmall);
+        ImGui::TextDisabled("[OFF] Porta %d parada", g_local_srv_port);
+        if (g_fontSmall) ImGui::PopFont();
+    }
 
-    if (g_fontSmall) ImGui::PushFont(g_fontSmall);
-    ImGui::TextDisabled("Endereco WebSocket:");
-    if (g_fontSmall) ImGui::PopFont();
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    if (ws_online) ImGui::TextColored(ImVec4(0.24f, 0.90f, 0.48f, 1.0f), "[CONECTADO] Sinalizacao");
+    else           ImGui::TextColored(ImVec4(0.95f, 0.34f, 0.34f, 1.0f), "[OFFLINE] Sinalizacao");
+
     ImGui::SetNextItemWidth(-1);
     ImGui::InputText("##srv_in", g_server_input, sizeof(g_server_input));
 
-    if (ImGui::Button("Reconectar Servidor", ImVec2(-1, 32))) {
-        g_server_url = g_server_input;
-        g_webSocket.stop();
-        g_webSocket.setUrl(g_server_url);
-        g_webSocket.start();
+    if (ImGui::Button("Conectar ao Endereco", ImVec2(-1, 30))) {
+        ReconectarWebSocketPara(g_server_input);
     }
+
     ImGui::EndChild();
     ImGui::PopStyleVar(2);
     ImGui::PopStyleColor();
@@ -963,7 +1082,6 @@ void DesenharDashboardModernoImGui() {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(26, 22));
     ImGui::BeginChild("##ContentArea", ImVec2(0, 0), false);
 
-    // Barra de conexao rapida no topo + acoes
     {
         if (g_fontTitle) ImGui::PushFont(g_fontTitle);
         if (g_active_tab == DashboardTab::ONLINE)        ImGui::TextUnformatted("Dispositivos Online");
@@ -985,7 +1103,7 @@ void DesenharDashboardModernoImGui() {
     }
     if (!banner.empty()) {
         ImGui::Spacing();
-        ImGui::TextColored(ImVec4(1.0f, 0.76f, 0.28f, 1.0f), "%s", banner.c_str());
+        ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.28f, 1.0f), "%s", banner.c_str());
     }
 
     ImGui::Spacing();
@@ -993,7 +1111,6 @@ void DesenharDashboardModernoImGui() {
     ImGui::Spacing();
 
     if (g_active_tab == DashboardTab::ONLINE) {
-        // Mini barra de acesso rapido por PIN tambem na aba Online
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.094f, 0.106f, 0.141f, 1.0f));
         ImGui::BeginChild("##QuickPinBar", ImVec2(-1, 60), true, ImGuiWindowFlags_NoScrollbar);
         ImGui::SetCursorPosY(13);
@@ -1016,10 +1133,9 @@ void DesenharDashboardModernoImGui() {
         if (hosts_copy.empty()) {
             ImGui::Spacing();
             ImGui::TextDisabled(ws_online
-                ? "Nenhum computador Host online no momento.\nExecute o arquivo unico remote_noob.exe no PC desejado e ele aparecera aqui automaticamente."
-                : "Servidor de sinalizacao offline. Verifique o server.py e clique em Reconectar Servidor na barra lateral.");
+                ? "Nenhum computador Host online no momento.\nExecute remote_noob.exe no PC desejado e ele aparecera aqui automaticamente."
+                : "Clique em 'Ligar Servidor Local' na barra lateral esquerda (ou informe o IP de um servidor externo).");
         } else {
-            // Grid moderno de Cards (2 ou 3 colunas responsivas)
             float areaW = ImGui::GetContentRegionAvail().x;
             int cols = std::max(1, static_cast<int>(areaW / 340.0f));
             float spacing = 16.0f;
@@ -1036,15 +1152,11 @@ void DesenharDashboardModernoImGui() {
                 ImGui::BeginChild("##HostCard", ImVec2(cardW, cardH), true, ImGuiWindowFlags_NoScrollbar);
 
                 auto it = g_contacts.find(h.id);
-                std::string titulo = (it != g_contacts.end() && !it->second.alias.empty())
-                                     ? it->second.alias : h.pc_name;
+                std::string titulo = (it != g_contacts.end() && !it->second.alias.empty()) ? it->second.alias : h.pc_name;
 
-                // Icone vetorial + Nome + Status badge
                 ImDrawList* dl = ImGui::GetWindowDrawList();
-                ImVec2 iconPos = ImGui::GetCursorScreenPos();
-                DesenharIconeMonitorVetorial(dl, iconPos, 40.0f,
-                                             h.busy ? IM_COL32(255, 175, 64, 255) : IM_COL32(62, 142, 255, 255),
-                                             !h.busy);
+                DesenharIconeMonitorVetorial(dl, ImGui::GetCursorScreenPos(), 40.0f,
+                                             h.busy ? IM_COL32(255, 175, 64, 255) : IM_COL32(62, 142, 255, 255), !h.busy);
 
                 ImGui::SetCursorPos(ImVec2(68, 12));
                 if (g_fontTitle) ImGui::PushFont(g_fontTitle);
@@ -1053,31 +1165,27 @@ void DesenharDashboardModernoImGui() {
 
                 ImGui::SetCursorPos(ImVec2(68, 36));
                 if (g_fontSmall) ImGui::PushFont(g_fontSmall);
-                ImGui::TextDisabled("%s%s%s • %s",
+                ImGui::TextDisabled("%s%s%s | %s",
                                     h.pc_name.c_str(),
                                     h.user_name.empty() ? "" : " (",
                                     h.user_name.empty() ? "" : (h.user_name + ")").c_str(),
                                     h.resolution.empty() ? "Tela" : h.resolution.c_str());
                 if (g_fontSmall) ImGui::PopFont();
 
-                // Linha PIN + IP + Status
                 ImGui::SetCursorPosY(72);
                 ImGui::Separator();
                 ImGui::SetCursorPosY(82);
                 ImGui::TextColored(ImVec4(0.45f, 0.78f, 1.0f, 1.0f), "PIN %s", FormatarPinBonito(h.id).c_str());
                 ImGui::SameLine();
-                ImGui::TextDisabled("• %s", h.ip.c_str());
+                ImGui::TextDisabled("| %s", h.ip.c_str());
                 ImGui::SameLine(cardW - 86.0f);
                 if (h.busy) ImGui::TextColored(ImVec4(1.0f, 0.68f, 0.25f, 1.0f), "OCUPADO");
                 else        ImGui::TextColored(ImVec4(0.24f, 0.90f, 0.48f, 1.0f), "LIVRE");
 
-                // Botoes de acao
                 ImGui::SetCursorPosY(118);
                 if (ImGui::Button("Conectar", ImVec2(cardW - 122.0f, 34))) {
                     auto& c = g_contacts[h.id];
-                    c.id = h.id;
-                    c.last_pc_name = h.pc_name;
-                    c.last_ip = h.ip;
+                    c.id = h.id; c.last_pc_name = h.pc_name; c.last_ip = h.ip;
                     SalvarContatos();
                     ConectarAoHost(h.id, c.alias.empty() ? h.pc_name : c.alias);
                 }
@@ -1085,9 +1193,7 @@ void DesenharDashboardModernoImGui() {
                 ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.155f, 0.175f, 0.235f, 1.0f));
                 ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.215f, 0.245f, 0.325f, 1.0f));
                 if (ImGui::Button("Apelido", ImVec2(80, 34))) {
-                    g_alias_modal_pin = h.id;
-                    g_alias_modal_pc = h.pc_name;
-                    g_alias_modal_ip = h.ip;
+                    g_alias_modal_pin = h.id; g_alias_modal_pc = h.pc_name; g_alias_modal_ip = h.ip;
                     std::string cur = (it != g_contacts.end()) ? it->second.alias : "";
                     strncpy_s(g_alias_buf, cur.c_str(), sizeof(g_alias_buf) - 1);
                     g_open_alias_modal = true;
@@ -1102,7 +1208,7 @@ void DesenharDashboardModernoImGui() {
         }
     } else if (g_active_tab == DashboardTab::CONTACTS) {
         if (g_contacts.empty()) {
-            ImGui::TextDisabled("Nenhum contato salvo ainda. Conecte a um dispositivo ou defina um apelido na aba Dispositivos Online.");
+            ImGui::TextDisabled("Nenhum contato salvo ainda.");
         } else {
             float areaW = ImGui::GetContentRegionAvail().x;
             int cols = std::max(1, static_cast<int>(areaW / 340.0f));
@@ -1123,8 +1229,7 @@ void DesenharDashboardModernoImGui() {
                 ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16, 14));
                 ImGui::BeginChild("##ContactCard", ImVec2(cardW, 152), true, ImGuiWindowFlags_NoScrollbar);
 
-                ImDrawList* dl = ImGui::GetWindowDrawList();
-                DesenharIconeMonitorVetorial(dl, ImGui::GetCursorScreenPos(), 38.0f,
+                DesenharIconeMonitorVetorial(ImGui::GetWindowDrawList(), ImGui::GetCursorScreenPos(), 38.0f,
                                              is_on ? IM_COL32(62, 142, 255, 255) : IM_COL32(90, 98, 118, 255), is_on);
 
                 ImGui::SetCursorPos(ImVec2(66, 12));
@@ -1133,11 +1238,11 @@ void DesenharDashboardModernoImGui() {
                 if (g_fontTitle) ImGui::PopFont();
 
                 ImGui::SetCursorPos(ImVec2(66, 36));
-                ImGui::TextDisabled("%s • PIN %s", c.last_pc_name.c_str(), FormatarPinBonito(c.id).c_str());
+                ImGui::TextDisabled("%s | PIN %s", c.last_pc_name.c_str(), FormatarPinBonito(c.id).c_str());
 
                 ImGui::SetCursorPosY(68);
-                if (is_on) ImGui::TextColored(ImVec4(0.24f, 0.90f, 0.48f, 1.0f), "● ONLINE (%s)", c.last_ip.c_str());
-                else       ImGui::TextDisabled("○ OFFLINE (ultimo IP: %s)", c.last_ip.c_str());
+                if (is_on) ImGui::TextColored(ImVec4(0.24f, 0.90f, 0.48f, 1.0f), "[ONLINE] %s", c.last_ip.c_str());
+                else       ImGui::TextDisabled("[OFFLINE] ultimo IP: %s", c.last_ip.c_str());
 
                 ImGui::SetCursorPosY(102);
                 ImGui::BeginDisabled(!is_on);
@@ -1147,9 +1252,8 @@ void DesenharDashboardModernoImGui() {
                 ImGui::EndDisabled();
                 ImGui::SameLine();
                 ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.55f, 0.17f, 0.20f, 1.0f));
-                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.72f, 0.22f, 0.26f, 1.0f));
                 if (ImGui::Button("Remover", ImVec2(80, 34))) to_remove = c.id;
-                ImGui::PopStyleColor(2);
+                ImGui::PopStyleColor();
 
                 ImGui::EndChild();
                 ImGui::PopStyleVar();
@@ -1162,7 +1266,6 @@ void DesenharDashboardModernoImGui() {
             }
         }
     } else {
-        // Aba Conexao Manual
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.098f, 0.112f, 0.152f, 1.0f));
         ImGui::BeginChild("##ManualCard", ImVec2(480, 180), true);
         ImGui::Text("Informe o PIN de 9 digitos exibido no remote_noob.exe:");
@@ -1181,11 +1284,7 @@ void DesenharDashboardModernoImGui() {
         ImGui::PopStyleColor();
     }
 
-    // Modal de edicao de apelido
-    if (g_open_alias_modal) {
-        ImGui::OpenPopup("Definir Apelido");
-        g_open_alias_modal = false;
-    }
+    if (g_open_alias_modal) { ImGui::OpenPopup("Definir Apelido"); g_open_alias_modal = false; }
     if (ImGui::BeginPopupModal("Definir Apelido", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::Text("Apelido para %s (PIN %s):", g_alias_modal_pc.c_str(), FormatarPinBonito(g_alias_modal_pin).c_str());
         ImGui::SetNextItemWidth(300);
@@ -1193,17 +1292,12 @@ void DesenharDashboardModernoImGui() {
         ImGui::Spacing();
         if (ImGui::Button("Salvar", ImVec2(110, 34)) || enterSave) {
             auto& c = g_contacts[g_alias_modal_pin];
-            c.id = g_alias_modal_pin;
-            c.alias = g_alias_buf;
-            c.last_pc_name = g_alias_modal_pc;
-            c.last_ip = g_alias_modal_ip;
+            c.id = g_alias_modal_pin; c.alias = g_alias_buf; c.last_pc_name = g_alias_modal_pc; c.last_ip = g_alias_modal_ip;
             SalvarContatos();
             ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.20f, 0.26f, 1.0f));
         if (ImGui::Button("Cancelar", ImVec2(110, 34))) ImGui::CloseCurrentPopup();
-        ImGui::PopStyleColor();
         ImGui::EndPopup();
     }
 
@@ -1221,7 +1315,7 @@ void DesenharBarraSessaoImGui(float& out_toolbar_h) {
     static bool fs_bar_visible = false;
     if (g_isFullscreen) {
         if (pt.y <= 8) fs_bar_visible = true;
-        else if (pt.y > 54) fs_bar_visible = false;
+        else if (pt.y > 56 && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) fs_bar_visible = false;
         if (!fs_bar_visible) {
             out_toolbar_h = 0.0f;
             return;
@@ -1231,58 +1325,43 @@ void DesenharBarraSessaoImGui(float& out_toolbar_h) {
     out_toolbar_h = 46.0f;
     ImGui::SetNextWindowPos(ImVec2(0, 0));
     ImGui::SetNextWindowSize(ImVec2(static_cast<float>(g_winW), out_toolbar_h));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12, 7));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10, 7));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.070f, 0.080f, 0.106f, g_isFullscreen ? 0.92f : 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.070f, 0.080f, 0.106f, g_isFullscreen ? 0.94f : 1.0f));
 
     ImGui::Begin("##SessionToolbar", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar);
 
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.76f, 0.19f, 0.22f, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.90f, 0.25f, 0.28f, 1.0f));
-    if (ImGui::Button("Desconectar", ImVec2(106, 32))) {
-        DesconectarSessaoAtual("Sessao encerrada.");
-    }
+    if (ImGui::Button("Desconectar", ImVec2(98, 32))) DesconectarSessaoAtual("Sessao encerrada.");
     ImGui::PopStyleColor(2);
 
     std::string cname, enc, chr;
     std::vector<std::string> res_list;
     {
         std::lock_guard<std::mutex> lock(g_info_mutex);
-        cname = g_connected_name;
-        enc = g_host_encoder;
-        chr = g_host_chroma;
-        res_list = g_host_resolutions;
+        cname = g_connected_name; enc = g_host_encoder; chr = g_host_chroma; res_list = g_host_resolutions;
     }
 
     ImGui::SameLine();
-    ImGui::TextColored(ImVec4(0.42f, 0.78f, 1.0f, 1.0f), "%s", cname.c_str());
-    ImGui::SameLine();
-    ImGui::TextDisabled("|");
-    ImGui::SameLine();
-
-    // Seletor de Qualidade
-    const char* qItems[] = { "Ultra 4:4:4", "Alta 4:2:0", "Leve" };
-    ImGui::SetNextItemWidth(114.0f);
+    // Qualidade ao vivo (Game 60 FPS, Ultra 4:4:4, Alta 4:2:0, Batata)
+    const char* qItems[] = { "Game 60 FPS", "Ultra 4:4:4", "Alta 4:2:0", "Batata (Leve)" };
+    ImGui::SetNextItemWidth(116.0f);
     int cur_q = g_quality_idx;
-    if (ImGui::Combo("##qual", &cur_q, qItems, 3)) {
-        EnviarQualidadeAoHost(cur_q);
-    }
+    if (ImGui::Combo("##qual", &cur_q, qItems, 4)) EnviarQualidadeAoHost(cur_q);
 
-    // Seletor de Resolucao Remota (se monitor do Host oferecer outras resolucoes!)
+    // Resolucao remota
     if (!res_list.empty()) {
         ImGui::SameLine();
         char curResLabel[32];
         snprintf(curResLabel, sizeof(curResLabel), "%ux%u", g_cur_vid_w, g_cur_vid_h);
-        ImGui::SetNextItemWidth(110.0f);
+        ImGui::SetNextItemWidth(104.0f);
         if (ImGui::BeginCombo("##res_combo", g_cur_vid_w > 0 ? curResLabel : "Resolucao")) {
-            if (ImGui::Selectable("Original (Restaurar)")) {
-                EnviarResolucaoAoHost(0, 0);
-            }
+            if (ImGui::Selectable("Original (Restaurar)")) EnviarResolucaoAoHost(0, 0);
             ImGui::Separator();
             for (const auto& rstr : res_list) {
-                bool sel = (rstr == curResLabel);
-                if (ImGui::Selectable(rstr.c_str(), sel)) {
+                if (ImGui::Selectable(rstr.c_str(), rstr == curResLabel)) {
                     int rw = 0, rh = 0;
                     if (sscanf_s(rstr.c_str(), "%dx%d", &rw, &rh) == 2 && rw >= 1024 && rh >= 720) {
                         EnviarResolucaoAoHost(rw, rh);
@@ -1293,26 +1372,70 @@ void DesenharBarraSessaoImGui(float& out_toolbar_h) {
         }
     }
 
+    // Botao Teclas do Sistema (Alt+Tab, Win, Ctrl+Esc, etc.)
+    ImGui::SameLine();
+    ImGui::PushStyleColor(ImGuiCol_Button, g_capture_sys_keys
+        ? ImVec4(0.14f, 0.56f, 0.34f, 1.0f) : ImVec4(0.18f, 0.20f, 0.26f, 1.0f));
+    if (ImGui::Button(g_capture_sys_keys ? "Teclas Sist: ON" : "Teclas Sist: OFF", ImVec2(124, 32))) {
+        g_capture_sys_keys = !g_capture_sys_keys;
+        if (!g_capture_sys_keys) webrtc_pipeline::SendDataMessage(json({ {"action", "release_all_keys"} }).dump());
+    }
+    ImGui::PopStyleColor();
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Quando ON, envia Alt+Tab, tecla Win, Ctrl+Esc, Alt+F4 e PrintScreen para o PC remoto.\n(Aperte Pause para soltar rapidamente)");
+    }
+
+    // Menu de Atalhos especiais (Ctrl+Alt+Del, TaskMgr, Win+R, Win+D...)
     ImGui::SameLine();
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.145f, 0.168f, 0.228f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.205f, 0.238f, 0.320f, 1.0f));
-    if (ImGui::Button(g_scale_1to1 ? "1:1 (F9)" : "Ajustar (F9)", ImVec2(102, 32))) g_scale_1to1 = !g_scale_1to1;
-    ImGui::SameLine();
-    if (ImGui::Button(g_sharpen_enabled ? "Nitidez: ON" : "Nitidez: OFF", ImVec2(104, 32))) g_sharpen_enabled = !g_sharpen_enabled;
-    ImGui::SameLine();
-    if (ImGui::Button(g_isFullscreen ? "Janela (F11)" : "Tela Cheia (F11)", ImVec2(118, 32))) AlternarTelaCheia(g_hWnd);
-    ImGui::PopStyleColor(2);
+    if (ImGui::Button("Atalhos", ImVec2(72, 32))) ImGui::OpenPopup("AtalhosPopup");
+    if (ImGui::BeginPopup("AtalhosPopup")) {
+        if (ImGui::MenuItem("Enviar Ctrl + Alt + Del")) {
+            webrtc_pipeline::SendDataMessage(json({ {"action", "send_cad"} }).dump());
+            g_file_mgr.AddToast("Comando Ctrl+Alt+Del / TaskMgr enviado.");
+        }
+        if (ImGui::MenuItem("Gerenciador de Tarefas (Ctrl+Shift+Esc)")) {
+            webrtc_pipeline::SendDataMessage(json({ {"action", "open_taskmgr"} }).dump());
+        }
+        ImGui::Separator();
+        if (ImGui::MenuItem("Executar (Win + R)"))     EnviarComboTeclas({ {VK_LWIN, true}, {'R', false} });
+        if (ImGui::MenuItem("Area de Trabalho (Win + D)")) EnviarComboTeclas({ {VK_LWIN, true}, {'D', false} });
+        if (ImGui::MenuItem("Fechar Janela (Alt + F4)")) EnviarComboTeclas({ {VK_LMENU, false}, {VK_F4, false} });
+        ImGui::Separator();
+        if (ImGui::MenuItem("Soltar Teclas Presas")) {
+            webrtc_pipeline::SendDataMessage(json({ {"action", "release_all_keys"} }).dump());
+        }
+        ImGui::EndPopup();
+    }
 
-    // Pill de Telemetria a direita
+    // Botao Gerenciador de Arquivos (Local <-> Remoto)
+    ImGui::SameLine();
+    ImGui::PushStyleColor(ImGuiCol_Button, g_file_mgr.visible
+        ? ImVec4(0.180f, 0.486f, 0.965f, 1.0f) : ImVec4(0.145f, 0.168f, 0.228f, 1.0f));
+    if (ImGui::Button("Arquivos", ImVec2(78, 32))) {
+        if (g_file_mgr.visible) g_file_mgr.visible = false;
+        else g_file_mgr.OpenAndRequestRemote();
+    }
+    ImGui::PopStyleColor();
+
+    ImGui::SameLine();
+    if (ImGui::Button(g_scale_1to1 ? "1:1" : "Ajustar", ImVec2(64, 32))) g_scale_1to1 = !g_scale_1to1;
+    ImGui::SameLine();
+    if (ImGui::Button(g_sharpen_enabled ? "Nit:ON" : "Nit:OFF", ImVec2(64, 32))) g_sharpen_enabled = !g_sharpen_enabled;
+    ImGui::SameLine();
+    if (ImGui::Button(g_isFullscreen ? "Janela" : "TelaCheia", ImVec2(78, 32))) AlternarTelaCheia(g_hWnd);
+    ImGui::PopStyleColor(); // pop color do Atalhos base
+
+    // HUD de telemetria limpo com '|' (ZERO '?' na fonte!)
     char hud[256];
     double rtt = g_rtt_ms.load();
-    snprintf(hud, sizeof(hud), "%ux%u • %.0f FPS • %.1f Mbps • %.1f ms • Dec %.1f ms • %s %s",
+    snprintf(hud, sizeof(hud), "%ux%u | %.0f FPS | %.1f Mbps | %.1f ms | Dec %.1f ms | %s %s",
              g_cur_vid_w, g_cur_vid_h, g_fps, g_mbps,
              rtt >= 0.0 ? rtt : 0.0, g_last_dec_ms, enc.c_str(), chr.c_str());
     if (g_fontSmall) ImGui::PushFont(g_fontSmall);
     float textW = ImGui::CalcTextSize(hud).x;
-    float rightX = ImGui::GetWindowWidth() - textW - 16.0f;
-    if (rightX > ImGui::GetCursorPosX() + 12.0f) {
+    float rightX = ImGui::GetWindowWidth() - textW - 14.0f;
+    if (rightX > ImGui::GetCursorPosX() + 8.0f) {
         ImGui::SameLine(rightX);
         ImVec4 hudCol = (rtt >= 0.0 && rtt < 25.0) ? ImVec4(0.28f, 0.92f, 0.56f, 1.0f)
                                                     : ImVec4(0.98f, 0.80f, 0.32f, 1.0f);
@@ -1325,9 +1448,18 @@ void DesenharBarraSessaoImGui(float& out_toolbar_h) {
     ImGui::PopStyleVar(2);
 
     if (!g_has_video_frame) {
+        std::string hstatus;
+        {
+            std::lock_guard<std::mutex> lock(g_info_mutex);
+            hstatus = g_host_status_msg;
+        }
         ImGui::SetNextWindowPos(ImVec2(g_winW * 0.5f, g_winH * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
         ImGui::Begin("##WaitVideo", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove);
         ImGui::Text("Conectando SRTP/UDP com %s...", cname.c_str());
+        if (!hstatus.empty()) {
+            ImGui::Spacing();
+            ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.28f, 1.0f), "%s", hstatus.c_str());
+        }
         ImGui::End();
     }
 }
@@ -1343,63 +1475,123 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 
     switch (uMsg) {
         case WM_APP + 1:
-            return 0; // Mensagem de wakeup instantaneo quando chega frame decodificado
+            return 0;
+
+        case WM_KILLFOCUS:
+            if (GetCapture() == hwnd) ReleaseCapture();
+            if (in_session) {
+                webrtc_pipeline::SendDataMessage(json({ {"action", "release_all_keys"} }).dump());
+            }
+            return 0;
 
         case WM_MOUSEMOVE: {
             int mx = GET_X_LPARAM(lParam);
             int my = GET_Y_LPARAM(lParam);
-            g_mouse_over_video = in_session && PontoDentroDoVideo(mx, my);
-            if (g_mouse_over_video && !imgui_wants_mouse) {
+            bool dragging = (GetCapture() == hwnd);
+            g_mouse_over_video = in_session && g_has_video_frame && !g_file_mgr.visible && PontoDentroDoVideo(mx, my);
+            if ((g_mouse_over_video || (dragging && in_session && g_has_video_frame)) && !imgui_wants_mouse) {
                 EnviarComandoMouseWebRTC(mx, my);
             }
             return 0;
         }
-        case WM_LBUTTONDOWN:
-            if (in_session && g_mouse_over_video && !imgui_wants_mouse)
-                webrtc_pipeline::SendDataMessage(json({ {"action", "mouse_down"}, {"button", "left"} }).dump());
+        case WM_LBUTTONDOWN: {
+            int mx = GET_X_LPARAM(lParam);
+            int my = GET_Y_LPARAM(lParam);
+            bool over = in_session && g_has_video_frame && !g_file_mgr.visible && PontoDentroDoVideo(mx, my);
+            g_mouse_over_video = over;
+            if (over && !imgui_wants_mouse) {
+                SetFocus(hwnd);
+                SetCapture(hwnd);
+                EnviarCliqueMouseWebRTC("mouse_down", "left", mx, my);
+            }
             return 0;
-        case WM_LBUTTONUP:
-            if (in_session && !imgui_wants_mouse)
-                webrtc_pipeline::SendDataMessage(json({ {"action", "mouse_up"}, {"button", "left"} }).dump());
+        }
+        case WM_LBUTTONUP: {
+            int mx = GET_X_LPARAM(lParam);
+            int my = GET_Y_LPARAM(lParam);
+            bool had_cap = (GetCapture() == hwnd);
+            if (had_cap) ReleaseCapture();
+            if (in_session && (had_cap || (!imgui_wants_mouse && !g_file_mgr.visible))) {
+                EnviarCliqueMouseWebRTC("mouse_up", "left", mx, my);
+            }
             return 0;
-        case WM_RBUTTONDOWN:
-            if (in_session && g_mouse_over_video && !imgui_wants_mouse)
-                webrtc_pipeline::SendDataMessage(json({ {"action", "mouse_down"}, {"button", "right"} }).dump());
+        }
+        case WM_RBUTTONDOWN: {
+            int mx = GET_X_LPARAM(lParam);
+            int my = GET_Y_LPARAM(lParam);
+            bool over = in_session && g_has_video_frame && !g_file_mgr.visible && PontoDentroDoVideo(mx, my);
+            g_mouse_over_video = over;
+            if (over && !imgui_wants_mouse) {
+                SetFocus(hwnd);
+                SetCapture(hwnd);
+                EnviarCliqueMouseWebRTC("mouse_down", "right", mx, my);
+            }
             return 0;
-        case WM_RBUTTONUP:
-            if (in_session && !imgui_wants_mouse)
-                webrtc_pipeline::SendDataMessage(json({ {"action", "mouse_up"}, {"button", "right"} }).dump());
+        }
+        case WM_RBUTTONUP: {
+            int mx = GET_X_LPARAM(lParam);
+            int my = GET_Y_LPARAM(lParam);
+            bool had_cap = (GetCapture() == hwnd);
+            if (had_cap) ReleaseCapture();
+            if (in_session && (had_cap || (!imgui_wants_mouse && !g_file_mgr.visible))) {
+                EnviarCliqueMouseWebRTC("mouse_up", "right", mx, my);
+            }
             return 0;
-        case WM_MBUTTONDOWN:
-            if (in_session && g_mouse_over_video && !imgui_wants_mouse)
-                webrtc_pipeline::SendDataMessage(json({ {"action", "mouse_down"}, {"button", "middle"} }).dump());
+        }
+        case WM_MBUTTONDOWN: {
+            int mx = GET_X_LPARAM(lParam);
+            int my = GET_Y_LPARAM(lParam);
+            bool over = in_session && g_has_video_frame && !g_file_mgr.visible && PontoDentroDoVideo(mx, my);
+            g_mouse_over_video = over;
+            if (over && !imgui_wants_mouse) {
+                SetFocus(hwnd);
+                SetCapture(hwnd);
+                EnviarCliqueMouseWebRTC("mouse_down", "middle", mx, my);
+            }
             return 0;
-        case WM_MBUTTONUP:
-            if (in_session && !imgui_wants_mouse)
-                webrtc_pipeline::SendDataMessage(json({ {"action", "mouse_up"}, {"button", "middle"} }).dump());
+        }
+        case WM_MBUTTONUP: {
+            int mx = GET_X_LPARAM(lParam);
+            int my = GET_Y_LPARAM(lParam);
+            bool had_cap = (GetCapture() == hwnd);
+            if (had_cap) ReleaseCapture();
+            if (in_session && (had_cap || (!imgui_wants_mouse && !g_file_mgr.visible))) {
+                EnviarCliqueMouseWebRTC("mouse_up", "middle", mx, my);
+            }
             return 0;
-        case WM_MOUSEWHEEL:
-            if (in_session && g_mouse_over_video && !imgui_wants_mouse)
+        }
+        case WM_MOUSEWHEEL: {
+            POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+            ScreenToClient(hwnd, &pt);
+            bool over = in_session && g_has_video_frame && !g_file_mgr.visible && PontoDentroDoVideo(pt.x, pt.y);
+            if (over && !imgui_wants_mouse)
                 webrtc_pipeline::SendDataMessage(json({ {"action", "mouse_wheel"}, {"delta", GET_WHEEL_DELTA_WPARAM(wParam)} }).dump());
             return 0;
+        }
 
         case WM_KEYDOWN:
+        case WM_SYSKEYDOWN: {
             if (wParam == VK_F11) { AlternarTelaCheia(hwnd); return 0; }
             if (in_session && wParam == VK_F10) { g_sharpen_enabled = !g_sharpen_enabled; return 0; }
             if (in_session && wParam == VK_F9) { g_scale_1to1 = !g_scale_1to1; return 0; }
-            if (in_session && !imgui_wants_kbd)
-                webrtc_pipeline::SendDataMessage(json({ {"action", "key_down"}, {"vk", static_cast<int>(wParam)} }).dump());
+            // Se hook de teclas de sistema esta OFF, envia teclas via WM_KEYDOWN com ScanCode + Extended!
+            if (in_session && !g_capture_sys_keys && !imgui_wants_kbd && !g_file_mgr.visible) {
+                int scan = (lParam >> 16) & 0xFF;
+                bool ext = ((lParam >> 24) & 1) != 0;
+                EnviarTeclaRemota(static_cast<int>(wParam), scan, ext, true);
+            }
             return 0;
-        case WM_SYSKEYDOWN:
-            if (in_session && !imgui_wants_kbd)
-                webrtc_pipeline::SendDataMessage(json({ {"action", "key_down"}, {"vk", static_cast<int>(wParam)} }).dump());
-            return 0;
+        }
         case WM_KEYUP:
-        case WM_SYSKEYUP:
+        case WM_SYSKEYUP: {
             if (wParam == VK_F9 || wParam == VK_F10 || wParam == VK_F11) return 0;
-            if (in_session && !imgui_wants_kbd)
-                webrtc_pipeline::SendDataMessage(json({ {"action", "key_up"}, {"vk", static_cast<int>(wParam)} }).dump());
+            if (in_session && !g_capture_sys_keys && !imgui_wants_kbd && !g_file_mgr.visible) {
+                int scan = (lParam >> 16) & 0xFF;
+                bool ext = ((lParam >> 24) & 1) != 0;
+                EnviarTeclaRemota(static_cast<int>(wParam), scan, ext, false);
+            }
             return 0;
+        }
 
         case WM_SIZE: {
             UINT newW = LOWORD(lParam);
@@ -1423,13 +1615,21 @@ int main(int argc, char* argv[]) {
     AtivarDpiAwarenessCompativel();
     CarregarConfiguracao(argc, argv);
     CarregarContatos();
+    g_file_mgr.InitLocal();
 
-    // Oculta janela preta de console em modo grafico normal (mantem em --list ou --console)
     if (!g_cli_list_only && !g_keep_console && g_cli_pin.empty()) {
         if (HWND hCon = GetConsoleWindow()) ShowWindow(hCon, SW_HIDE);
     }
 
     ix::initNetSystem();
+    g_local_ips = signaling_server::GetLocalIPv4Addresses();
+
+    if (g_cli_start_server) {
+        signaling_server::Start(g_local_srv_port);
+        g_server_url = "ws://127.0.0.1:" + std::to_string(g_local_srv_port);
+        strncpy_s(g_server_input, g_server_url.c_str(), sizeof(g_server_input) - 1);
+    }
+
     g_webSocket.setUrl(g_server_url);
 
     g_webSocket.setOnMessageCallback([](const ix::WebSocketMessagePtr& msg) {
@@ -1477,6 +1677,8 @@ int main(int argc, char* argv[]) {
                         if (g_webSocket.getReadyState() == ix::ReadyState::Open) g_webSocket.send(sdp_msg);
                     });
                     webrtc_pipeline::SetOnVideoPacketReceived(OnVideoFrameFromNetwork);
+                    webrtc_pipeline::SetOnFileTextReceived([](const std::string& s) { g_file_mgr.OnRemoteText(s); });
+                    webrtc_pipeline::SetOnFileBinaryReceived([](const uint8_t* d, size_t sz) { g_file_mgr.OnRemoteBinary(d, sz); });
                     webrtc_pipeline::SetOnDataReceived([](const std::string& data) {
                         try {
                             json j = json::parse(data);
@@ -1489,10 +1691,22 @@ int main(int argc, char* argv[]) {
                             } else if (act == "cursor_shape") {
                                 std::lock_guard<std::mutex> lock(g_cursor_mutex);
                                 g_remote_cursor_shape = j.value("shape", "arrow");
+                            } else if (act == "host_status") {
+                                std::string smsg = j.value("msg", "");
+                                {
+                                    std::lock_guard<std::mutex> lock(g_info_mutex);
+                                    g_host_status_msg = smsg;
+                                }
+                                if (!smsg.empty()) g_file_mgr.AddToast(smsg);
                             } else if (act == "host_info") {
                                 std::lock_guard<std::mutex> lock(g_info_mutex);
                                 g_host_encoder = j.value("encoder", "h264");
                                 g_host_chroma = j.value("chroma", "");
+                                std::string qm = j.value("quality", "game_60");
+                                if (qm == "game_60") g_quality_idx = 0;
+                                else if (qm == "ultra_444") g_quality_idx = 1;
+                                else if (qm == "high") g_quality_idx = 2;
+                                else if (qm == "potato") g_quality_idx = 3;
                                 if (j.contains("resolutions") && j["resolutions"].is_array()) {
                                     g_host_resolutions.clear();
                                     for (const auto& r : j["resolutions"]) {
@@ -1505,8 +1719,7 @@ int main(int argc, char* argv[]) {
                     webrtc_pipeline::Initialize(webrtc_pipeline::Role::ADMIN, "stun:stun.l.google.com:19302");
                     webrtc_pipeline::StartConnection();
                 } else if (tipo == "error") {
-                    std::string err = resposta.value("msg", "Host Indisponivel");
-                    DesconectarSessaoAtual("Erro: " + err);
+                    DesconectarSessaoAtual("Erro: " + resposta.value("msg", "Host Indisponivel"));
                 } else if (tipo == "offer" || tipo == "answer" || tipo == "candidate") {
                     webrtc_pipeline::ProcessSignalingMessage(msg->str);
                 }
@@ -1525,6 +1738,7 @@ int main(int argc, char* argv[]) {
             if (ok) snapshot = g_online_hosts;
         }
         g_webSocket.stop();
+        signaling_server::Stop();
         if (!ok) {
             std::cerr << "[ADMIN ERRO] Servidor indisponivel em " << g_server_url << std::endl;
             return 1;
@@ -1544,23 +1758,25 @@ int main(int argc, char* argv[]) {
     WNDCLASSW wc = {};
     wc.lpfnWndProc = WindowProc;
     wc.hInstance = GetModuleHandle(NULL);
-    wc.lpszClassName = L"RemoteNoobAdminProClass";
+    wc.lpszClassName = L"RemoteNoobAdminProV4Class";
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
     RegisterClassW(&wc);
 
     g_hWnd = CreateWindowExW(
-        0, L"RemoteNoobAdminProClass", L"Remote Noob Pro",
+        0, L"RemoteNoobAdminProV4Class", L"Remote Noob Pro v4",
         WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, g_winW, g_winH,
         NULL, NULL, GetModuleHandle(NULL), NULL
     );
 
     if (!g_hWnd || !InicializarD3D11(g_hWnd)) {
         g_webSocket.stop();
+        signaling_server::Stop();
         timeEndPeriod(1);
         return 1;
     }
 
     AtivarBarraTituloEscuraWin11(g_hWnd);
+    g_kbdHook = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKeyboardProc, GetModuleHandle(NULL), 0);
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -1581,7 +1797,6 @@ int main(int argc, char* argv[]) {
 
     MSG msg = {};
     while (g_running) {
-        // Durante sessao conectada: acorda em < 0.1ms no mouse/teclado ou novo frame (ZERO bloqueio VSync!)
         if (g_app_state == AppState::CONNECTED) {
             MsgWaitForMultipleObjects(0, nullptr, FALSE, 2, QS_ALLINPUT);
         }
@@ -1622,10 +1837,8 @@ int main(int argc, char* argv[]) {
                     UploadPlanoCompacto(g_pTexY, local_copy.planeY.data(), local_copy.width, local_copy.height);
                     UploadPlanoCompacto(g_pTexU, local_copy.planeU.data(), local_copy.chromaW, local_copy.chromaH);
                     UploadPlanoCompacto(g_pTexV, local_copy.planeV.data(), local_copy.chromaW, local_copy.chromaH);
-                    g_cur_vid_w = local_copy.width;
-                    g_cur_vid_h = local_copy.height;
-                    g_cur_cw = local_copy.chromaW;
-                    g_cur_ch = local_copy.chromaH;
+                    g_cur_vid_w = local_copy.width; g_cur_vid_h = local_copy.height;
+                    g_cur_cw = local_copy.chromaW; g_cur_ch = local_copy.chromaH;
                     g_last_dec_ms = local_copy.dec_ms;
                     g_cur_full_range = local_copy.isFullRange;
                     g_has_video_frame = true;
@@ -1637,35 +1850,25 @@ int main(int argc, char* argv[]) {
                     if (ms >= 1000) {
                         g_fps = (fps_frames * 1000.0) / ms;
                         g_mbps = (fps_bytes * 8.0) / (ms * 1000.0);
-                        fps_frames = 0;
-                        fps_bytes = 0;
-                        fps_t0 = now;
+                        fps_frames = 0; fps_bytes = 0; fps_t0 = now;
                     }
                 }
             }
         }
 
-        // Em sessao conectada: so redesenha/apresenta se chegou novo frame OU a cada 16ms para UI da barra
         auto now_frame = std::chrono::steady_clock::now();
         bool need_ui_tick = (g_app_state != AppState::CONNECTED) ||
             (std::chrono::duration_cast<std::chrono::milliseconds>(now_frame - last_ui_present).count() >= 16);
-
-        if (!new_video_frame && !need_ui_tick) {
-            continue;
-        }
+        if (!new_video_frame && !need_ui_tick) continue;
         last_ui_present = now_frame;
 
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
 
-        // Sincroniza forma do cursor local nativo (0 ms!) com o cursor do Host
-        if (g_app_state == AppState::CONNECTED && g_mouse_over_video && !ImGui::GetIO().WantCaptureMouse) {
+        if (g_app_state == AppState::CONNECTED && g_mouse_over_video && !ImGui::GetIO().WantCaptureMouse && !g_file_mgr.visible) {
             std::string shape;
-            {
-                std::lock_guard<std::mutex> lock(g_cursor_mutex);
-                shape = g_remote_cursor_shape;
-            }
+            { std::lock_guard<std::mutex> lock(g_cursor_mutex); shape = g_remote_cursor_shape; }
             ImGui::SetMouseCursor(MapearFormaCursorImGui(shape));
         }
 
@@ -1674,7 +1877,9 @@ int main(int argc, char* argv[]) {
             DesenharDashboardModernoImGui();
         } else {
             DesenharBarraSessaoImGui(toolbar_h);
+            g_file_mgr.DrawWindow(static_cast<float>(g_winW), static_cast<float>(g_winH));
         }
+        g_file_mgr.DrawToasts(static_cast<float>(g_winW), static_cast<float>(g_winH));
 
         ImGui::Render();
 
@@ -1689,10 +1894,8 @@ int main(int argc, char* argv[]) {
 
             int destW = availW, destH = availH, destX = 0, destY = topOffset;
             if (g_scale_1to1 && static_cast<int>(g_cur_vid_w) <= availW && static_cast<int>(g_cur_vid_h) <= availH) {
-                destW = static_cast<int>(g_cur_vid_w);
-                destH = static_cast<int>(g_cur_vid_h);
-                destX = (availW - destW) / 2;
-                destY = topOffset + (availH - destH) / 2;
+                destW = static_cast<int>(g_cur_vid_w); destH = static_cast<int>(g_cur_vid_h);
+                destX = (availW - destW) / 2; destY = topOffset + (availH - destH) / 2;
             } else {
                 float srcAspect = static_cast<float>(g_cur_vid_w) / static_cast<float>(std::max<UINT>(1, g_cur_vid_h));
                 float winAspect = static_cast<float>(availW) / static_cast<float>(availH);
@@ -1705,6 +1908,12 @@ int main(int argc, char* argv[]) {
                 }
             }
             g_targetRect = { destX, destY, destX + destW, destY + destH };
+            {
+                POINT curPt;
+                if (GetCursorPos(&curPt) && ScreenToClient(g_hWnd, &curPt)) {
+                    g_mouse_over_video = !g_file_mgr.visible && PontoDentroDoVideo(curPt.x, curPt.y);
+                }
+            }
 
             bool isScaling = (destW != static_cast<int>(g_cur_vid_w) || destH != static_cast<int>(g_cur_vid_h));
             if (g_pParamsCB) {
@@ -1749,17 +1958,17 @@ int main(int argc, char* argv[]) {
         g_pContext->RSSetViewports(1, &fullVp);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
 
-        if (g_app_state == AppState::CONNECTED) {
-            g_pSwapChain->Present(0, 0); // Latencia ZERO durante a sessao!
-        } else {
-            g_pSwapChain->Present(1, 0); // VSync suave no Dashboard (baixo consumo de GPU)
-        }
+        if (g_app_state == AppState::CONNECTED) g_pSwapChain->Present(0, 0);
+        else g_pSwapChain->Present(1, 0);
     }
 
+    if (g_kbdHook) UnhookWindowsHookEx(g_kbdHook);
     g_running = false;
     g_enc_cv.notify_all();
+    g_file_mgr.ResetSession();
     g_webSocket.stop();
     webrtc_pipeline::Shutdown();
+    signaling_server::Stop();
 
     if (g_decode_thread.joinable()) g_decode_thread.join();
     if (g_bg_thread.joinable()) g_bg_thread.join();

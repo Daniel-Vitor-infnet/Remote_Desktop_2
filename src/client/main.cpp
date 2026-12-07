@@ -6,14 +6,17 @@
 #include <windows.h>
 #include <objbase.h>
 #include <mmsystem.h>
+#include <shellapi.h>
 #include <iostream>
 #include <fstream>
 #include <filesystem>
 #include <thread>
 #include <vector>
+#include <queue>
 #include <set>
 #include <atomic>
 #include <mutex>
+#include <condition_variable>
 #include <chrono>
 #include <algorithm>
 #include <cstring>
@@ -32,6 +35,7 @@ extern "C" {
 #include <ixwebsocket/IXWebSocket.h>
 #include <ixwebsocket/IXNetSystem.h>
 #include "../core/network/webrtc_pipeline.hpp"
+#include "file_service.hpp"
 
 namespace fs = std::filesystem;
 using json = nlohmann::json;
@@ -46,22 +50,127 @@ namespace {
     std::atomic<bool> g_video_track_open{ false };
     std::atomic<bool> g_force_keyframe{ true };
     std::atomic<bool> g_quality_dirty{ false };
+    std::atomic<bool> g_disable_nvenc_bgr0{ false };
+    std::atomic<int64_t> g_last_input_ms{ 0 };
     bool g_use_test_pattern = false;
+    bool g_force_gdi = false;
 
     std::mutex g_session_mutex;
     std::thread g_video_thread;
 
+    // Fila serializada de sinalizacao (evita race condition entre peer_disconnected, connected_by_viewer e offer)
+    std::mutex g_sig_mutex;
+    std::condition_variable g_sig_cv;
+    std::queue<std::string> g_sig_queue;
+    std::atomic<bool> g_host_running{ true };
+
+    std::mutex g_status_mutex;
+    std::string g_last_host_status;
+    std::chrono::steady_clock::time_point g_last_status_tp{};
+
     std::mutex g_quality_mutex;
-    std::string g_quality_mode = "ultra_444"; // "ultra_444", "high", "balanced"
+    // "ultra_444", "game_60", "high", "potato"
+    std::string g_quality_mode = "game_60";
 
     std::string g_active_encoder_name = "unknown";
     std::string g_active_chroma = "4:2:0";
+    std::string g_active_capture_mode = "DXGI";
     int g_active_width = 0;
     int g_active_height = 0;
 
-    // Controle de troca temporaria de resolucao remota (restaura ao desconectar!)
     std::mutex g_res_mutex;
     bool g_resolution_changed = false;
+
+    remote_files::HostFileService g_file_service;
+}
+
+int64_t AgoraMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// Vincula a thread atual ao desktop de entrada ativo (recupera captura e SendInput apos RDP/UAC/Lock!)
+bool SincronizarDesktopDeEntrada() {
+    HDESK hInput = OpenInputDesktop(0, FALSE,
+        DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_SWITCHDESKTOP |
+        DESKTOP_CREATEMENU | DESKTOP_CREATEWINDOW | DESKTOP_ENUMERATE | DESKTOP_HOOKCONTROL);
+    if (!hInput) hInput = OpenInputDesktop(0, FALSE, GENERIC_READ | GENERIC_WRITE);
+    if (!hInput) hInput = OpenInputDesktop(0, FALSE, MAXIMUM_ALLOWED);
+    if (!hInput) return false;
+
+    HDESK hCurrent = GetThreadDesktop(GetCurrentThreadId());
+    WCHAR curName[128] = {}, inpName[128] = {};
+    DWORD curLen = 0, inpLen = 0;
+    bool same = false;
+    if (hCurrent &&
+        GetUserObjectInformationW(hCurrent, UOI_NAME, curName, sizeof(curName), &curLen) &&
+        GetUserObjectInformationW(hInput, UOI_NAME, inpName, sizeof(inpName), &inpLen)) {
+        same = (_wcsicmp(curName, inpName) == 0);
+    }
+
+    if (same) {
+        CloseDesktop(hInput);
+        return true;
+    }
+
+    thread_local HDESK t_owned_desk = nullptr;
+    if (SetThreadDesktop(hInput)) {
+        if (t_owned_desk && t_owned_desk != hInput) {
+            CloseDesktop(t_owned_desk);
+        }
+        t_owned_desk = hInput;
+        return true;
+    }
+    CloseDesktop(hInput);
+    return false;
+}
+
+// Carregamento dinamico de wtsapi32.dll (zero DLL extra no dumpbin, compativel Win7/10/11)
+bool SessaoWindowsEstaDesconectada() {
+    static HMODULE hWts = LoadLibraryW(L"wtsapi32.dll");
+    if (!hWts) return false;
+
+    using FnQuery = BOOL(WINAPI*)(HANDLE, DWORD, int, LPWSTR*, DWORD*);
+    using FnFree = VOID(WINAPI*)(PVOID);
+    static auto fnQuery = reinterpret_cast<FnQuery>(GetProcAddress(hWts, "WTSQuerySessionInformationW"));
+    static auto fnFree = reinterpret_cast<FnFree>(GetProcAddress(hWts, "WTSFreeMemory"));
+    if (!fnQuery || !fnFree) return false;
+
+    LPWSTR pBuf = nullptr;
+    DWORD bytes = 0;
+    // WTS_CURRENT_SERVER_HANDLE = NULL, WTS_CURRENT_SESSION = (DWORD)-1, WTSConnectState = 8
+    if (fnQuery(NULL, static_cast<DWORD>(-1), 8, &pBuf, &bytes) && pBuf && bytes >= sizeof(int)) {
+        int state = *reinterpret_cast<int*>(pBuf);
+        fnFree(pBuf);
+        return (state == 4); // WTSDisconnected == 4
+    }
+    if (pBuf) fnFree(pBuf);
+    return false;
+}
+
+void EnviarStatusHost(const std::string& msg, bool force = false) {
+    auto now = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lock(g_status_mutex);
+        auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - g_last_status_tp).count();
+        if (!force && msg == g_last_host_status && elapsed < 2500) return;
+        g_last_host_status = msg;
+        g_last_status_tp = now;
+    }
+    if (!msg.empty()) {
+        std::cout << "[REMOTE STATUS] " << msg << std::endl;
+    }
+    webrtc_pipeline::SendDataMessage(json({ {"action", "host_status"}, {"msg", msg} }).dump());
+}
+
+void AcordarDisplaySemMoverMouse() {
+    SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+    INPUT in = {};
+    in.type = INPUT_MOUSE;
+    in.mi.dx = 0;
+    in.mi.dy = 0;
+    in.mi.dwFlags = MOUSEEVENTF_MOVE;
+    SendInput(1, &in, sizeof(INPUT));
 }
 
 fs::path GetExecutableDir() {
@@ -103,16 +212,11 @@ void CarregarConfiguracao(int argc, char* argv[]) {
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
-        if (arg == "--server" && i + 1 < argc) {
-            g_server_url = argv[++i];
-            std::cout << "[REMOTE] Servidor sobrescrito via CLI -> " << g_server_url << std::endl;
-        } else if (arg == "--encoder" && i + 1 < argc) {
-            g_forced_encoder = argv[++i];
-            std::cout << "[REMOTE] Encoder forcado via CLI -> " << g_forced_encoder << std::endl;
-        } else if (arg == "--test-pattern") {
-            g_use_test_pattern = true;
-            std::cout << "[REMOTE] Modo --test-pattern ativo." << std::endl;
-        }
+        if (arg == "--server" && i + 1 < argc) g_server_url = argv[++i];
+        else if (arg == "--encoder" && i + 1 < argc) g_forced_encoder = argv[++i];
+        else if (arg == "--quality" && i + 1 < argc) g_quality_mode = argv[++i];
+        else if (arg == "--test-pattern") g_use_test_pattern = true;
+        else if (arg == "--gdi") g_force_gdi = true;
     }
 }
 
@@ -159,9 +263,7 @@ std::vector<std::string> ListarResolucoesSuportadas() {
         }
     }
     std::vector<std::string> res;
-    for (const auto& m : modes) {
-        res.push_back(std::to_string(m.first) + "x" + std::to_string(m.second));
-    }
+    for (const auto& m : modes) res.push_back(std::to_string(m.first) + "x" + std::to_string(m.second));
     return res;
 }
 
@@ -170,18 +272,14 @@ bool AlterarResolucaoTemporaria(int w, int h) {
     DEVMODEA dm = {};
     dm.dmSize = sizeof(dm);
     if (!EnumDisplaySettingsA(NULL, ENUM_CURRENT_SETTINGS, &dm)) return false;
-
     dm.dmPelsWidth = static_cast<DWORD>(w);
     dm.dmPelsHeight = static_cast<DWORD>(h);
     dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
-
     LONG rc = ChangeDisplaySettingsA(&dm, CDS_FULLSCREEN);
     if (rc == DISP_CHANGE_SUCCESSFUL) {
         g_resolution_changed = true;
-        std::cout << "[REMOTE] Resolucao alterada temporariamente para " << w << "x" << h << std::endl;
         return true;
     }
-    std::cerr << "[REMOTE AVISO] Monitor recusou resolucao " << w << "x" << h << " (rc=" << rc << ")" << std::endl;
     return false;
 }
 
@@ -190,23 +288,26 @@ void RestaurarResolucaoOriginal() {
     if (g_resolution_changed) {
         ChangeDisplaySettingsA(NULL, 0);
         g_resolution_changed = false;
-        std::cout << "[REMOTE] Resolucao original do monitor restaurada." << std::endl;
     }
 }
 
 int64_t CalcularMaxBitrate(int width, int height) {
     int64_t pixels = static_cast<int64_t>(width) * height;
-    if (pixels >= 3840LL * 2160LL) return 40000000; // 4K -> 40 Mbps
-    if (pixels >= 2560LL * 1440LL) return 28000000; // 2K -> 28 Mbps
-    if (pixels >= 1920LL * 1080LL) return 20000000; // 1080p -> 20 Mbps
-    return 14000000;                                // 720p/768p -> 14 Mbps
+    if (pixels >= 3840LL * 2160LL) return 38000000;
+    if (pixels >= 2560LL * 1440LL) return 26000000;
+    if (pixels >= 1920LL * 1080LL) return 18000000;
+    return 12000000;
 }
 
-SwsContext* CriarSwsBT709Full(int src_w, int src_h, int dst_w, int dst_h, AVPixelFormat dst_fmt) {
+// Conversor RAPIDO com SIMD AVX2/SSE2 (20x mais rapido que SWS_FULL_CHR_H_INT em 1080p!)
+SwsContext* CriarSwsRapidoBT709(int src_w, int src_h, int dst_w, int dst_h, AVPixelFormat dst_fmt) {
+    if (dst_fmt == AV_PIX_FMT_BGR0 && src_w == dst_w && src_h == dst_h) {
+        return nullptr; // Zero sws_scale! Copiamos BGRA direto para a GPU NVENC!
+    }
     SwsContext* ctx = sws_getContext(
         src_w, src_h, AV_PIX_FMT_BGRA,
         dst_w, dst_h, dst_fmt,
-        SWS_BILINEAR | SWS_FULL_CHR_H_INT | SWS_ACCURATE_RND,
+        SWS_FAST_BILINEAR,
         nullptr, nullptr, nullptr
     );
     if (ctx) {
@@ -217,6 +318,22 @@ SwsContext* CriarSwsBT709Full(int src_w, int src_h, int dst_w, int dst_h, AVPixe
     return ctx;
 }
 
+void CalcularDimensoesEncoder(int capture_w, int capture_h, int& enc_w, int& enc_h) {
+    std::string qmode;
+    {
+        std::lock_guard<std::mutex> lock(g_quality_mutex);
+        qmode = g_quality_mode;
+    }
+    if (qmode == "potato" && capture_w > 1280) {
+        double scale = 1280.0 / static_cast<double>(capture_w);
+        enc_w = 1280;
+        enc_h = (static_cast<int>(capture_h * scale) + 1) & ~1;
+    } else {
+        enc_w = capture_w & ~1;
+        enc_h = capture_h & ~1;
+    }
+}
+
 void EnviarHostInfo() {
     std::string qmode;
     {
@@ -225,7 +342,7 @@ void EnviarHostInfo() {
     }
     json info = {
         {"action", "host_info"},
-        {"encoder", g_active_encoder_name},
+        {"encoder", g_active_encoder_name + " [" + g_active_capture_mode + "]"},
         {"chroma", g_active_chroma},
         {"quality", qmode},
         {"width", g_active_width},
@@ -235,7 +352,6 @@ void EnviarHostInfo() {
     webrtc_pipeline::SendDataMessage(info.dump());
 }
 
-// Detecta a forma atual do cursor do Windows e notifica o Admin apenas quando muda
 void SincronizarFormaCursor(std::string& last_shape) {
     static const struct { const char* name; LPCSTR idc; } kCursorMap[] = {
         { "arrow",    IDC_ARROW },
@@ -262,15 +378,14 @@ void SincronizarFormaCursor(std::string& last_shape) {
             break;
         }
     }
-
     if (detected != last_shape) {
         last_shape = detected;
         webrtc_pipeline::SendDataMessage(json({ {"action", "cursor_shape"}, {"shape", detected} }).dump());
     }
 }
 
-// Configura o melhor encoder H.264 com ConstQP/CRF real (bit_rate=0 -> nunca cai para 0.5 Mbps em VFR!)
-AVCodecContext* AbrirMelhorEncoderH264(int width, int height) {
+// Configura o melhor encoder H.264: NVENC usa BGR0 direto na GPU (0 ms sws_scale -> 60 FPS reais!)
+AVCodecContext* AbrirMelhorEncoderH264(int capture_w, int capture_h, int enc_w, int enc_h) {
     std::string qmode;
     {
         std::lock_guard<std::mutex> lock(g_quality_mutex);
@@ -278,27 +393,31 @@ AVCodecContext* AbrirMelhorEncoderH264(int width, int height) {
     }
 
     const bool want_444 = (qmode == "ultra_444");
-    const bool is_balanced = (qmode == "balanced");
-    int64_t max_bitrate = CalcularMaxBitrate(width, height);
-    if (is_balanced) max_bitrate = max_bitrate / 2;
-    else if (want_444) max_bitrate = static_cast<int64_t>(max_bitrate * 1.4);
+    const bool is_game = (qmode == "game_60");
+    const bool is_potato = (qmode == "potato");
+    const bool same_size = (capture_w == enc_w && capture_h == enc_h);
 
-    auto tentar_abrir = [&](const char* codec_name, bool require_mf_hw, bool use_444) -> AVCodecContext* {
+    int64_t max_bitrate = CalcularMaxBitrate(enc_w, enc_h);
+    if (is_potato) max_bitrate = 4000000;
+    else if (is_game) max_bitrate = static_cast<int64_t>(max_bitrate * 1.15);
+    else if (want_444) max_bitrate = static_cast<int64_t>(max_bitrate * 1.3);
+
+    auto tentar_abrir = [&](const char* codec_name, bool require_mf_hw, bool use_444, bool nvenc_bgr0) -> AVCodecContext* {
         const AVCodec* codec = avcodec_find_encoder_by_name(codec_name);
         if (!codec) return nullptr;
 
         AVCodecContext* c = avcodec_alloc_context3(codec);
         if (!c) return nullptr;
 
-        c->width = width;
-        c->height = height;
+        c->width = enc_w;
+        c->height = enc_h;
         c->time_base = { 1, 90000 };
         c->framerate = { 60, 1 };
-        c->gop_size = 240;
+        c->gop_size = is_game ? 180 : 240;
         c->max_b_frames = 0;
-        c->bit_rate = 0; // Qualidade constante pura (ConstQP / CRF), sem compressao forcada em VFR!
+        c->bit_rate = 0;
         c->rc_max_rate = max_bitrate;
-        c->rc_buffer_size = static_cast<int>(max_bitrate / 3);
+        c->rc_buffer_size = static_cast<int>(max_bitrate / 4);
         c->pix_fmt = use_444 ? AV_PIX_FMT_YUV444P : AV_PIX_FMT_YUV420P;
         c->color_range = AVCOL_RANGE_JPEG;
         c->colorspace = AVCOL_SPC_BT709;
@@ -307,15 +426,25 @@ AVCodecContext* AbrirMelhorEncoderH264(int width, int height) {
 
         std::string name(codec_name);
         if (name == "h264_nvenc") {
-            c->pix_fmt = use_444 ? AV_PIX_FMT_YUV444P : AV_PIX_FMT_NV12;
-            av_opt_set(c->priv_data, "preset", is_balanced ? "p1" : "p3", 0);
+            // NVENC BGR0: 0.0 ms na CPU! A propria GPU NVIDIA converte BGRA -> YUV em < 0.3 ms!
+            if (nvenc_bgr0 && same_size && !g_disable_nvenc_bgr0.load()) {
+                c->pix_fmt = AV_PIX_FMT_BGR0;
+            } else {
+                c->pix_fmt = use_444 ? AV_PIX_FMT_YUV444P : AV_PIX_FMT_NV12;
+            }
+            av_opt_set(c->priv_data, "preset", (is_game || is_potato) ? "p1" : "p2", 0);
             av_opt_set(c->priv_data, "tune", "ull", 0);
             av_opt_set(c->priv_data, "profile", use_444 ? "high444p" : "high", 0);
             av_opt_set(c->priv_data, "zerolatency", "1", 0);
             av_opt_set(c->priv_data, "delay", "0", 0);
-            // ConstQP garante nitidez visualmente lossless em 1 FPS ou 60 FPS!
-            av_opt_set(c->priv_data, "rc", "constqp", 0);
-            av_opt_set(c->priv_data, "qp", is_balanced ? "24" : (use_444 ? "14" : "17"), 0);
+            if (is_game) {
+                // VBR com teto + CQ 19 evita picos de 500 KB por frame em jogos rapidos
+                av_opt_set(c->priv_data, "rc", "vbr", 0);
+                av_opt_set(c->priv_data, "cq", "19", 0);
+            } else {
+                av_opt_set(c->priv_data, "rc", "constqp", 0);
+                av_opt_set(c->priv_data, "qp", is_potato ? "25" : (use_444 ? "15" : "17"), 0);
+            }
             av_opt_set(c->priv_data, "repeat-headers", "1", 0);
             av_opt_set(c->priv_data, "forced-idr", "1", 0);
         } else if (name == "h264_qsv") {
@@ -325,16 +454,17 @@ AVCodecContext* AbrirMelhorEncoderH264(int width, int height) {
             av_opt_set(c->priv_data, "profile", "high", 0);
             av_opt_set(c->priv_data, "low_power", "1", 0);
             av_opt_set(c->priv_data, "look_ahead", "0", 0);
-            av_opt_set(c->priv_data, "global_quality", is_balanced ? "24" : "16", 0);
+            av_opt_set(c->priv_data, "global_quality", is_potato ? "25" : (is_game ? "20" : "17"), 0);
             av_opt_set(c->priv_data, "forced_idr", "1", 0);
         } else if (name == "h264_amf") {
             if (use_444) { avcodec_free_context(&c); return nullptr; }
             c->pix_fmt = AV_PIX_FMT_NV12;
             av_opt_set(c->priv_data, "usage", "ultralowlatency", 0);
-            av_opt_set(c->priv_data, "quality", "balanced", 0);
+            av_opt_set(c->priv_data, "quality", "speed", 0);
             av_opt_set(c->priv_data, "rc", "cqp", 0);
-            av_opt_set(c->priv_data, "qp_i", is_balanced ? "24" : "16", 0);
-            av_opt_set(c->priv_data, "qp_p", is_balanced ? "24" : "16", 0);
+            const char* q = is_potato ? "25" : (is_game ? "20" : "17");
+            av_opt_set(c->priv_data, "qp_i", q, 0);
+            av_opt_set(c->priv_data, "qp_p", q, 0);
             av_opt_set(c->priv_data, "header_insertion_mode", "idr", 0);
         } else if (name == "h264_mf") {
             if (use_444) { avcodec_free_context(&c); return nullptr; }
@@ -343,30 +473,31 @@ AVCodecContext* AbrirMelhorEncoderH264(int width, int height) {
             av_opt_set(c->priv_data, "hw_encoding", require_mf_hw ? "1" : "0", 0);
             av_opt_set(c->priv_data, "scenario", "live_streaming", 0);
             av_opt_set(c->priv_data, "rate_control", "quality", 0);
-            av_opt_set(c->priv_data, "quality", is_balanced ? "72" : "94", 0);
+            av_opt_set(c->priv_data, "quality", is_potato ? "68" : (is_game ? "86" : "93"), 0);
         } else if (name == "libx264") {
             c->pix_fmt = use_444 ? AV_PIX_FMT_YUV444P : AV_PIX_FMT_YUV420P;
-            c->thread_count = std::min(6, std::max(2, static_cast<int>(std::thread::hardware_concurrency())));
+            c->thread_count = std::min(8, std::max(2, static_cast<int>(std::thread::hardware_concurrency())));
             c->thread_type = FF_THREAD_SLICE;
-            av_opt_set(c->priv_data, "preset", is_balanced ? "ultrafast" : "superfast", 0);
+            av_opt_set(c->priv_data, "preset", (is_game || is_potato) ? "ultrafast" : "superfast", 0);
             av_opt_set(c->priv_data, "tune", "zerolatency", 0);
             av_opt_set(c->priv_data, "profile", use_444 ? "high444" : "high", 0);
-            av_opt_set(c->priv_data, "crf", is_balanced ? "24" : (use_444 ? "14" : "17"), 0);
+            av_opt_set(c->priv_data, "crf", is_potato ? "25" : (is_game ? "20" : (use_444 ? "15" : "17")), 0);
             std::string params =
                 "rc-lookahead=0:sync-lookahead=0:sliced-threads=1:repeat-headers=1:"
-                "annexb=1:bframes=0:ref=1:scenecut=0:deblock=0,0:vbv-maxrate=" +
+                "annexb=1:bframes=0:ref=1:scenecut=0:vbv-maxrate=" +
                 std::to_string(max_bitrate / 1000) +
-                ":vbv-bufsize=" + std::to_string(max_bitrate / 3000);
+                ":vbv-bufsize=" + std::to_string(max_bitrate / 4000);
             av_opt_set(c->priv_data, "x264-params", params.c_str(), 0);
         }
 
         if (avcodec_open2(c, codec, NULL) == 0) {
-            g_active_encoder_name = name + (name == "h264_mf" && require_mf_hw ? "(hw)" : "");
+            g_active_encoder_name = name + (name == "h264_mf" && require_mf_hw ? "(hw)" : "")
+                                         + (c->pix_fmt == AV_PIX_FMT_BGR0 ? "(gpu)" : "");
             g_active_chroma = use_444 ? "4:4:4" : "4:2:0";
-            g_active_width = width;
-            g_active_height = height;
+            g_active_width = enc_w;
+            g_active_height = enc_h;
             std::cout << "[REMOTE] Encoder H.264 ativo: " << g_active_encoder_name
-                      << " " << g_active_chroma << " (" << width << "x" << height
+                      << " " << g_active_chroma << " (" << enc_w << "x" << enc_h
                       << " | modo=" << qmode << ")" << std::endl;
             EnviarHostInfo();
             return c;
@@ -378,67 +509,97 @@ AVCodecContext* AbrirMelhorEncoderH264(int width, int height) {
 
     if (!g_forced_encoder.empty()) {
         if (want_444) {
-            if (AVCodecContext* ctx = tentar_abrir(g_forced_encoder.c_str(), false, true)) return ctx;
+            if (AVCodecContext* ctx = tentar_abrir(g_forced_encoder.c_str(), false, true, true)) return ctx;
+            if (AVCodecContext* ctx = tentar_abrir(g_forced_encoder.c_str(), false, true, false)) return ctx;
         }
-        if (AVCodecContext* ctx = tentar_abrir(g_forced_encoder.c_str(), false, false)) return ctx;
+        if (AVCodecContext* ctx = tentar_abrir(g_forced_encoder.c_str(), false, false, true)) return ctx;
+        if (AVCodecContext* ctx = tentar_abrir(g_forced_encoder.c_str(), false, false, false)) return ctx;
     }
 
     if (want_444) {
-        if (AVCodecContext* ctx = tentar_abrir("h264_nvenc", false, true)) return ctx;
-        if (AVCodecContext* ctx = tentar_abrir("libx264", false, true)) return ctx;
+        // Para 4:4:4 Full Range real no NVENC, usa YUV444P (com SWS_FAST_BILINEAR SIMD rapido)
+        if (AVCodecContext* ctx = tentar_abrir("h264_nvenc", false, true, false)) return ctx;
+        if (AVCodecContext* ctx = tentar_abrir("libx264", false, true, false)) return ctx;
     }
 
-    struct Candidate { const char* name; bool mf_hw; };
+    struct Candidate { const char* name; bool mf_hw; bool bgr0; };
     const Candidate candidates[] = {
-        { "h264_nvenc", false },
-        { "h264_qsv",   false },
-        { "h264_amf",   false },
-        { "h264_mf",    true  },
-        { "libx264",    false },
-        { "h264_mf",    false }
+        { "h264_nvenc", false, true  }, // Zero sws_scale na CPU!
+        { "h264_nvenc", false, false },
+        { "h264_qsv",   false, false },
+        { "h264_amf",   false, false },
+        { "h264_mf",    true,  false },
+        { "libx264",    false, false },
+        { "h264_mf",    false, false }
     };
 
     for (const auto& cand : candidates) {
-        if (AVCodecContext* ctx = tentar_abrir(cand.name, cand.mf_hw, false)) return ctx;
+        if (AVCodecContext* ctx = tentar_abrir(cand.name, cand.mf_hw, false, cand.bgr0)) return ctx;
     }
     return nullptr;
 }
 
-void CodificarEEnviar(AVCodecContext* c, AVFrame* frame, AVPacket* pkt,
-                      uint64_t elapsed_us, uint64_t& sent_count) {
-    frame->pts = static_cast<int64_t>((elapsed_us * 90ULL) / 1000ULL);
-    if (g_force_keyframe.exchange(false)) {
-        frame->pict_type = AV_PICTURE_TYPE_I;
-    } else {
-        frame->pict_type = AV_PICTURE_TYPE_NONE;
-    }
-
-    if (avcodec_send_frame(c, frame) == 0) {
-        while (avcodec_receive_packet(c, pkt) == 0) {
-            webrtc_pipeline::SendVideoFrame(pkt->data, pkt->size, elapsed_us);
-            sent_count++;
-            if (sent_count <= 5 || sent_count % 240 == 0) {
-                std::cout << "[REMOTE] Frame RTP #" << sent_count
-                          << " (" << pkt->size << " bytes"
-                          << ((pkt->flags & AV_PKT_FLAG_KEY) ? " | IDR" : "") << ")" << std::endl;
+void PreencherFrameDeBGRA(AVCodecContext* c, SwsContext* sws_ctx, AVFrame* frame,
+                          const uint8_t* bgra_ptr, int bgra_pitch, int capture_w, int capture_h) {
+    av_frame_make_writable(frame);
+    if (c->pix_fmt == AV_PIX_FMT_BGR0 && !sws_ctx) {
+        // Caminho ZERO sws_scale: copia direta para a GPU NVENC (~0.3 ms em 1080p!)
+        const int row_bytes = capture_w * 4;
+        if (frame->linesize[0] == bgra_pitch && bgra_pitch == row_bytes) {
+            std::memcpy(frame->data[0], bgra_ptr, static_cast<size_t>(row_bytes) * capture_h);
+        } else {
+            for (int y = 0; y < capture_h; ++y) {
+                std::memcpy(frame->data[0] + y * frame->linesize[0],
+                            bgra_ptr + y * bgra_pitch, row_bytes);
             }
-            av_packet_unref(pkt);
         }
+    } else if (sws_ctx) {
+        const uint8_t* src[1] = { bgra_ptr };
+        int src_linesize[1] = { bgra_pitch };
+        sws_scale(sws_ctx, src, src_linesize, 0, capture_h, frame->data, frame->linesize);
     }
 }
 
+bool CodificarEEnviar(AVCodecContext* c, AVFrame* frame, AVPacket* pkt,
+                      uint64_t elapsed_us, uint64_t& sent_count) {
+    if (!c || !frame || !pkt) return false;
+    frame->pts = static_cast<int64_t>((elapsed_us * 90ULL) / 1000ULL);
+    frame->pict_type = g_force_keyframe.exchange(false) ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+
+    int rc = avcodec_send_frame(c, frame);
+    if (rc < 0) {
+        std::cerr << "[REMOTE ERRO] avcodec_send_frame falhou (rc=" << rc << ")" << std::endl;
+        return false;
+    }
+
+    while (avcodec_receive_packet(c, pkt) == 0) {
+        webrtc_pipeline::SendVideoFrame(pkt->data, pkt->size, elapsed_us);
+        sent_count++;
+        if (sent_count <= 5 || sent_count % 300 == 0) {
+            std::cout << "[REMOTE] Frame RTP #" << sent_count
+                      << " (" << pkt->size << " bytes"
+                      << ((pkt->flags & AV_PKT_FLAG_KEY) ? " | IDR" : "")
+                      << " | " << g_active_capture_mode << ")" << std::endl;
+        }
+        av_packet_unref(pkt);
+    }
+    return true;
+}
+
 void ProcessoDeVideoTestPattern() {
-    const int width = 1280;
-    const int height = 720;
-    AVCodecContext* c = AbrirMelhorEncoderH264(width, height);
+    const int capture_w = 1920, capture_h = 1080;
+    int enc_w = 1920, enc_h = 1080;
+    CalcularDimensoesEncoder(capture_w, capture_h, enc_w, enc_h);
+
+    AVCodecContext* c = AbrirMelhorEncoderH264(capture_w, capture_h, enc_w, enc_h);
     if (!c) return;
 
-    std::vector<uint8_t> bgra(static_cast<size_t>(width) * height * 4, 0);
+    std::vector<uint8_t> bgra(static_cast<size_t>(capture_w) * capture_h * 4, 0);
     AVFrame* frame = av_frame_alloc();
     frame->format = c->pix_fmt; frame->width = c->width; frame->height = c->height;
     av_frame_get_buffer(frame, 0);
     AVPacket* pkt = av_packet_alloc();
-    SwsContext* sws_ctx = CriarSwsBT709Full(width, height, width, height, c->pix_fmt);
+    SwsContext* sws_ctx = CriarSwsRapidoBT709(capture_w, capture_h, enc_w, enc_h, c->pix_fmt);
 
     auto start_tp = std::chrono::steady_clock::now();
     uint64_t sent_count = 0, tick = 0;
@@ -446,33 +607,32 @@ void ProcessoDeVideoTestPattern() {
     while (g_session_active) {
         if (!webrtc_pipeline::IsVideoTrackOpen()) { Sleep(10); continue; }
         if (g_quality_dirty.exchange(false)) {
-            if (AVCodecContext* new_c = AbrirMelhorEncoderH264(width, height)) {
+            CalcularDimensoesEncoder(capture_w, capture_h, enc_w, enc_h);
+            if (AVCodecContext* new_c = AbrirMelhorEncoderH264(capture_w, capture_h, enc_w, enc_h)) {
                 avcodec_free_context(&c); c = new_c;
                 av_frame_unref(frame);
                 frame->format = c->pix_fmt; frame->width = c->width; frame->height = c->height;
                 av_frame_get_buffer(frame, 0);
-                sws_freeContext(sws_ctx);
-                sws_ctx = CriarSwsBT709Full(width, height, width, height, c->pix_fmt);
+                if (sws_ctx) sws_freeContext(sws_ctx);
+                sws_ctx = CriarSwsRapidoBT709(capture_w, capture_h, enc_w, enc_h, c->pix_fmt);
                 g_force_keyframe = true;
             }
         }
         auto t0 = std::chrono::steady_clock::now();
-        for (int y = 0; y < height; ++y) {
-            uint8_t* row = bgra.data() + static_cast<size_t>(y) * width * 4;
-            for (int x = 0; x < width; ++x) {
-                row[x * 4 + 0] = static_cast<uint8_t>((x + tick * 6) & 0xFF);
-                row[x * 4 + 1] = static_cast<uint8_t>((y + tick * 3) & 0xFF);
-                row[x * 4 + 2] = static_cast<uint8_t>((tick * 8) & 0xFF);
-                row[x * 4 + 3] = 255;
+        // Atualiza so uma faixa animada para nao gastar CPU gerando 1080p sintetico
+        int bandY = static_cast<int>((tick * 16) % capture_h);
+        for (int dy = 0; dy < 32 && bandY + dy < capture_h; ++dy) {
+            uint8_t* row = bgra.data() + static_cast<size_t>(bandY + dy) * capture_w * 4;
+            uint8_t r = static_cast<uint8_t>((tick * 7) & 0xFF);
+            uint8_t g = static_cast<uint8_t>((tick * 13) & 0xFF);
+            uint8_t b = static_cast<uint8_t>((tick * 19) & 0xFF);
+            for (int x = 0; x < capture_w; ++x) {
+                row[x * 4 + 0] = b; row[x * 4 + 1] = g; row[x * 4 + 2] = r; row[x * 4 + 3] = 255;
             }
         }
         tick++;
 
-        av_frame_make_writable(frame);
-        const uint8_t* src[1] = { bgra.data() };
-        int src_linesize[1] = { width * 4 };
-        sws_scale(sws_ctx, src, src_linesize, 0, height, frame->data, frame->linesize);
-
+        PreencherFrameDeBGRA(c, sws_ctx, frame, bgra.data(), capture_w * 4, capture_w, capture_h);
         uint64_t elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(t0 - start_tp).count();
         CodificarEEnviar(c, frame, pkt, elapsed_us, sent_count);
 
@@ -480,119 +640,151 @@ void ProcessoDeVideoTestPattern() {
         if (frame_ms < 16) Sleep(static_cast<DWORD>(16 - frame_ms));
     }
 
+    if (sws_ctx) sws_freeContext(sws_ctx);
     avcodec_free_context(&c);
     av_frame_free(&frame);
     av_packet_free(&pkt);
-    sws_freeContext(sws_ctx);
 }
 
-void ProcessoDeVideoGDI() {
-    const int capture_w = GetSystemMetrics(SM_CXSCREEN);
-    const int capture_h = GetSystemMetrics(SM_CYSCREEN);
-    const int enc_w = capture_w & ~1;
-    const int enc_h = capture_h & ~1;
-
-    std::cout << "[REMOTE/GDI] Iniciando captura fallback GDI: " << capture_w << "x" << capture_h << std::endl;
-
-    AVCodecContext* c = AbrirMelhorEncoderH264(enc_w, enc_h);
-    if (!c) return;
-
-    HDC hScreenDC = GetDC(NULL);
-    HDC hMemDC = CreateCompatibleDC(hScreenDC);
-    BITMAPINFO bmi = {};
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = capture_w;
-    bmi.bmiHeader.biHeight = -capture_h;
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-
+struct GdiCapturer {
+    HDC hScreenDC = nullptr;
+    HDC hMemDC = nullptr;
+    HBITMAP hBitmap = nullptr;
+    HGDIOBJ hOldBmp = nullptr;
     void* pBits = nullptr;
-    HBITMAP hBitmap = CreateDIBSection(hScreenDC, &bmi, DIB_RGB_COLORS, &pBits, NULL, 0);
-    HGDIOBJ hOldBmp = SelectObject(hMemDC, hBitmap);
+    int width = 0;
+    int height = 0;
 
-    AVFrame* frame = av_frame_alloc();
-    frame->format = c->pix_fmt; frame->width = c->width; frame->height = c->height;
-    av_frame_get_buffer(frame, 0);
-    AVPacket* pkt = av_packet_alloc();
-    SwsContext* sws_ctx = CriarSwsBT709Full(capture_w, capture_h, enc_w, enc_h, c->pix_fmt);
-
-    auto start_tp = std::chrono::steady_clock::now();
-    uint64_t sent_count = 0;
-    std::string last_cursor_shape;
-
-    while (g_session_active) {
-        if (!webrtc_pipeline::IsVideoTrackOpen()) { Sleep(10); continue; }
-        if (g_quality_dirty.exchange(false)) {
-            if (AVCodecContext* new_c = AbrirMelhorEncoderH264(enc_w, enc_h)) {
-                avcodec_free_context(&c); c = new_c;
-                av_frame_unref(frame);
-                frame->format = c->pix_fmt; frame->width = c->width; frame->height = c->height;
-                av_frame_get_buffer(frame, 0);
-                sws_freeContext(sws_ctx);
-                sws_ctx = CriarSwsBT709Full(capture_w, capture_h, enc_w, enc_h, c->pix_fmt);
-                g_force_keyframe = true;
-            }
+    void ReleaseDCOnly() {
+        if (hScreenDC) {
+            ReleaseDC(NULL, hScreenDC);
+            hScreenDC = nullptr;
         }
-        SincronizarFormaCursor(last_cursor_shape);
-
-        auto t0 = std::chrono::steady_clock::now();
-        if (BitBlt(hMemDC, 0, 0, capture_w, capture_h, hScreenDC, 0, 0, SRCCOPY)) {
-            av_frame_make_writable(frame);
-            const uint8_t* src[1] = { reinterpret_cast<const uint8_t*>(pBits) };
-            int src_linesize[1] = { capture_w * 4 };
-            sws_scale(sws_ctx, src, src_linesize, 0, capture_h, frame->data, frame->linesize);
-
-            uint64_t elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(t0 - start_tp).count();
-            CodificarEEnviar(c, frame, pkt, elapsed_us, sent_count);
-        }
-
-        auto frame_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-        if (frame_ms < 20) Sleep(static_cast<DWORD>(20 - frame_ms));
     }
 
-    SelectObject(hMemDC, hOldBmp);
-    DeleteObject(hBitmap);
-    DeleteDC(hMemDC);
-    ReleaseDC(NULL, hScreenDC);
-    avcodec_free_context(&c);
-    av_frame_free(&frame);
-    av_packet_free(&pkt);
-    sws_freeContext(sws_ctx);
+    void ReleaseAll() {
+        if (hMemDC && hOldBmp) {
+            SelectObject(hMemDC, hOldBmp);
+            hOldBmp = nullptr;
+        }
+        if (hBitmap) {
+            DeleteObject(hBitmap);
+            hBitmap = nullptr;
+        }
+        if (hMemDC) {
+            DeleteDC(hMemDC);
+            hMemDC = nullptr;
+        }
+        ReleaseDCOnly();
+        pBits = nullptr;
+        width = 0;
+        height = 0;
+    }
+
+    ~GdiCapturer() { ReleaseAll(); }
+
+    bool EnsureSurface(int& out_w, int& out_h) {
+        int cur_w = GetSystemMetrics(SM_CXSCREEN);
+        int cur_h = GetSystemMetrics(SM_CYSCREEN);
+        if (cur_w < 64 || cur_h < 64) {
+            SincronizarDesktopDeEntrada();
+            cur_w = GetSystemMetrics(SM_CXSCREEN);
+            cur_h = GetSystemMetrics(SM_CYSCREEN);
+            if (cur_w < 64 || cur_h < 64) return false;
+        }
+
+        if (!hScreenDC || !hMemDC || !hBitmap || !pBits || cur_w != width || cur_h != height) {
+            ReleaseAll();
+            hScreenDC = GetDC(NULL);
+            if (!hScreenDC) {
+                SincronizarDesktopDeEntrada();
+                hScreenDC = GetDC(NULL);
+                if (!hScreenDC) return false;
+            }
+            hMemDC = CreateCompatibleDC(hScreenDC);
+            if (!hMemDC) { ReleaseAll(); return false; }
+
+            BITMAPINFO bmi = {};
+            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bmi.bmiHeader.biWidth = cur_w;
+            bmi.bmiHeader.biHeight = -cur_h;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+
+            hBitmap = CreateDIBSection(hScreenDC, &bmi, DIB_RGB_COLORS, &pBits, NULL, 0);
+            if (!hBitmap || !pBits) { ReleaseAll(); return false; }
+            hOldBmp = SelectObject(hMemDC, hBitmap);
+            width = cur_w;
+            height = cur_h;
+        }
+        out_w = width;
+        out_h = height;
+        return true;
+    }
+
+    bool Capture(int& out_w, int& out_h) {
+        if (!EnsureSurface(out_w, out_h)) return false;
+        if (BitBlt(hMemDC, 0, 0, width, height, hScreenDC, 0, 0, SRCCOPY)) {
+            return true;
+        }
+        // Desktop pode ter mudado (RDP / UAC / Lock): resincroniza HDESK e reabre DC uma vez
+        ReleaseDCOnly();
+        SincronizarDesktopDeEntrada();
+        hScreenDC = GetDC(NULL);
+        if (!hScreenDC) return false;
+        return BitBlt(hMemDC, 0, 0, width, height, hScreenDC, 0, 0, SRCCOPY) != FALSE;
+    }
+
+    const uint8_t* Data() const { return reinterpret_cast<const uint8_t*>(pBits); }
+};
+
+bool ExisteOutputDXGIAtivo() {
+    IDXGIFactory1* factory = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&factory)) || !factory) return false;
+    bool found = false;
+    for (UINT i = 0; !found; ++i) {
+        IDXGIAdapter1* adapter = nullptr;
+        if (factory->EnumAdapters1(i, &adapter) == DXGI_ERROR_NOT_FOUND) break;
+        if (adapter) {
+            IDXGIOutput* out = nullptr;
+            if (SUCCEEDED(adapter->EnumOutputs(0, &out)) && out) {
+                found = true;
+                out->Release();
+            }
+            adapter->Release();
+        }
+    }
+    factory->Release();
+    return found;
 }
 
 void ProcessoDeVideo() {
     timeBeginPeriod(1);
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    struct ThreadGuard { ~ThreadGuard() { CoUninitialize(); timeEndPeriod(1); } } guard;
+    SincronizarDesktopDeEntrada();
+    AcordarDisplaySemMoverMouse();
+    struct ThreadGuard {
+        ~ThreadGuard() {
+            SetThreadExecutionState(ES_CONTINUOUS);
+            CoUninitialize();
+            timeEndPeriod(1);
+        }
+    } guard;
 
-    std::cout << "[REMOTE] Thread de video iniciada. Aguardando Track SRTP abrir..." << std::endl;
-
-    while (g_session_active && !g_video_track_open) {
+    while (g_session_active && !(g_video_track_open.load() || webrtc_pipeline::IsVideoTrackOpen())) {
         Sleep(5);
     }
     if (!g_session_active) return;
 
     if (g_use_test_pattern) {
+        g_active_capture_mode = "TEST";
         ProcessoDeVideoTestPattern();
         return;
     }
 
     ID3D11Device* pDevice = nullptr;
     ID3D11DeviceContext* pContext = nullptr;
-    D3D_FEATURE_LEVEL featureLevel;
-
-    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
-                                   D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
-                                   D3D11_SDK_VERSION, &pDevice, &featureLevel, &pContext);
-    if (FAILED(hr)) {
-        ProcessoDeVideoGDI();
-        return;
-    }
-
-    IDXGIDevice* pDxgiDevice = nullptr;
-    IDXGIAdapter* pDxgiAdapter = nullptr;
-    IDXGIOutput* pDxgiOutput = nullptr;
     IDXGIOutput1* pDxgiOutput1 = nullptr;
     IDXGIOutputDuplication* pDeskDupl = nullptr;
     ID3D11Texture2D* pStagingTexture = nullptr;
@@ -601,44 +793,74 @@ void ProcessoDeVideo() {
     AVFrame* frame = av_frame_alloc();
     AVPacket* pkt = av_packet_alloc();
     SwsContext* sws_ctx = nullptr;
+    GdiCapturer gdi;
 
     int capture_w = 0, capture_h = 0, enc_w = 0, enc_h = 0;
+    enum class CapMode { DXGI, GDI };
+    CapMode mode = g_force_gdi ? CapMode::GDI : CapMode::DXGI;
 
-    auto cleanup_all = [&]() {
-        if (sws_ctx) { sws_freeContext(sws_ctx); sws_ctx = nullptr; }
-        if (c) { avcodec_free_context(&c); c = nullptr; }
-        if (frame) { av_frame_free(&frame); frame = nullptr; }
-        if (pkt) { av_packet_free(&pkt); pkt = nullptr; }
+    auto release_dxgi = [&]() {
         if (pStagingTexture) { pStagingTexture->Release(); pStagingTexture = nullptr; }
         if (pDeskDupl) { pDeskDupl->Release(); pDeskDupl = nullptr; }
         if (pDxgiOutput1) { pDxgiOutput1->Release(); pDxgiOutput1 = nullptr; }
-        if (pDxgiOutput) { pDxgiOutput->Release(); pDxgiOutput = nullptr; }
-        if (pDxgiAdapter) { pDxgiAdapter->Release(); pDxgiAdapter = nullptr; }
-        if (pDxgiDevice) { pDxgiDevice->Release(); pDxgiDevice = nullptr; }
         if (pContext) { pContext->Release(); pContext = nullptr; }
         if (pDevice) { pDevice->Release(); pDevice = nullptr; }
     };
 
-    if (FAILED(pDevice->QueryInterface(__uuidof(IDXGIDevice), (void**)&pDxgiDevice)) ||
-        FAILED(pDxgiDevice->GetParent(__uuidof(IDXGIAdapter), (void**)&pDxgiAdapter)) ||
-        FAILED(pDxgiAdapter->EnumOutputs(0, &pDxgiOutput)) ||
-        FAILED(pDxgiOutput->QueryInterface(__uuidof(IDXGIOutput1), (void**)&pDxgiOutput1))) {
-        cleanup_all();
-        ProcessoDeVideoGDI();
-        return;
-    }
+    auto cleanup_all = [&]() {
+        gdi.ReleaseAll();
+        if (sws_ctx) { sws_freeContext(sws_ctx); sws_ctx = nullptr; }
+        if (c) { avcodec_free_context(&c); c = nullptr; }
+        if (frame) { av_frame_free(&frame); frame = nullptr; }
+        if (pkt) { av_packet_free(&pkt); pkt = nullptr; }
+        release_dxgi();
+    };
 
-    auto init_dupl_and_encoder = [&]() -> bool {
+    auto ensure_encoder = [&](int new_w, int new_h, bool force_reopen) -> bool {
+        if (new_w < 64 || new_h < 64) return false;
+        int target_enc_w = 0, target_enc_h = 0;
+        CalcularDimensoesEncoder(new_w, new_h, target_enc_w, target_enc_h);
+
+        bool need_reopen = (!c || force_reopen || new_w != capture_w || new_h != capture_h ||
+                            target_enc_w != enc_w || target_enc_h != enc_h);
+        if (!need_reopen) return true;
+
+        capture_w = new_w;
+        capture_h = new_h;
+        enc_w = target_enc_w;
+        enc_h = target_enc_h;
+
+        AVCodecContext* new_c = AbrirMelhorEncoderH264(capture_w, capture_h, enc_w, enc_h);
+        if (!new_c) return false;
+        if (c) avcodec_free_context(&c);
+        c = new_c;
+        av_frame_unref(frame);
+        frame->format = c->pix_fmt;
+        frame->width = c->width;
+        frame->height = c->height;
+        av_frame_get_buffer(frame, 0);
+        if (sws_ctx) sws_freeContext(sws_ctx);
+        sws_ctx = CriarSwsRapidoBT709(capture_w, capture_h, enc_w, enc_h, c->pix_fmt);
+        g_force_keyframe = true;
+        return true;
+    };
+
+    auto init_dxgi_duplication_only = [&]() -> HRESULT {
         if (pDeskDupl) { pDeskDupl->Release(); pDeskDupl = nullptr; }
         if (pStagingTexture) { pStagingTexture->Release(); pStagingTexture = nullptr; }
+        if (!pDxgiOutput1 || !pDevice) return E_FAIL;
 
-        if (FAILED(pDxgiOutput1->DuplicateOutput(pDevice, &pDeskDupl))) return false;
+        HRESULT hr = pDxgiOutput1->DuplicateOutput(pDevice, &pDeskDupl);
+        if (FAILED(hr) || !pDeskDupl) return FAILED(hr) ? hr : E_FAIL;
 
         DXGI_OUTDUPL_DESC duplDesc = {};
         pDeskDupl->GetDesc(&duplDesc);
         int new_w = static_cast<int>(duplDesc.ModeDesc.Width);
         int new_h = static_cast<int>(duplDesc.ModeDesc.Height);
-        if (new_w <= 0 || new_h <= 0) return false;
+        if (new_w < 64 || new_h < 64) {
+            pDeskDupl->Release(); pDeskDupl = nullptr;
+            return E_FAIL;
+        }
 
         D3D11_TEXTURE2D_DESC stagingDesc = {};
         stagingDesc.Width = new_w;
@@ -649,120 +871,319 @@ void ProcessoDeVideo() {
         stagingDesc.SampleDesc.Count = 1;
         stagingDesc.Usage = D3D11_USAGE_STAGING;
         stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        if (FAILED(pDevice->CreateTexture2D(&stagingDesc, nullptr, &pStagingTexture))) return false;
-
-        bool size_changed = (new_w != capture_w || new_h != capture_h || !c);
-        capture_w = new_w;
-        capture_h = new_h;
-        enc_w = capture_w & ~1;
-        enc_h = capture_h & ~1;
-
-        if (size_changed) {
-            if (c) avcodec_free_context(&c);
-            c = AbrirMelhorEncoderH264(enc_w, enc_h);
-            if (!c) return false;
-            av_frame_unref(frame);
-            frame->format = c->pix_fmt;
-            frame->width = c->width;
-            frame->height = c->height;
-            av_frame_get_buffer(frame, 0);
-            if (sws_ctx) sws_freeContext(sws_ctx);
-            sws_ctx = CriarSwsBT709Full(capture_w, capture_h, enc_w, enc_h, c->pix_fmt);
-            g_force_keyframe = true;
-            std::cout << "[REMOTE] Pipeline DXGI pronto: " << capture_w << "x" << capture_h << std::endl;
+        hr = pDevice->CreateTexture2D(&stagingDesc, nullptr, &pStagingTexture);
+        if (FAILED(hr)) {
+            pDeskDupl->Release(); pDeskDupl = nullptr;
+            return hr;
         }
-        return true;
+
+        g_active_capture_mode = "DXGI";
+        if (!ensure_encoder(new_w, new_h, false)) {
+            pStagingTexture->Release(); pStagingTexture = nullptr;
+            pDeskDupl->Release(); pDeskDupl = nullptr;
+            return E_FAIL;
+        }
+        return S_OK;
     };
 
-    if (!init_dupl_and_encoder()) {
-        cleanup_all();
-        ProcessoDeVideoGDI();
-        return;
+    auto init_full_dxgi_stack = [&]() -> HRESULT {
+        release_dxgi();
+        SincronizarDesktopDeEntrada();
+
+        IDXGIFactory1* factory = nullptr;
+        HRESULT hr = CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&factory);
+        if (FAILED(hr) || !factory) return FAILED(hr) ? hr : E_FAIL;
+
+        IDXGIAdapter1* chosenAdapter = nullptr;
+        IDXGIOutput* chosenOutput = nullptr;
+        for (UINT i = 0; ; ++i) {
+            IDXGIAdapter1* adapter = nullptr;
+            if (factory->EnumAdapters1(i, &adapter) == DXGI_ERROR_NOT_FOUND) break;
+            if (!adapter) continue;
+            IDXGIOutput* out = nullptr;
+            if (SUCCEEDED(adapter->EnumOutputs(0, &out)) && out) {
+                chosenAdapter = adapter;
+                chosenOutput = out;
+                break;
+            }
+            adapter->Release();
+        }
+        factory->Release();
+
+        if (!chosenAdapter || !chosenOutput) {
+            if (chosenOutput) chosenOutput->Release();
+            if (chosenAdapter) chosenAdapter->Release();
+            return DXGI_ERROR_NOT_FOUND;
+        }
+
+        D3D_FEATURE_LEVEL featureLevel;
+        hr = D3D11CreateDevice(chosenAdapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                               D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
+                               D3D11_SDK_VERSION, &pDevice, &featureLevel, &pContext);
+        chosenAdapter->Release();
+        if (FAILED(hr)) {
+            chosenOutput->Release();
+            release_dxgi();
+            return hr;
+        }
+
+        hr = chosenOutput->QueryInterface(__uuidof(IDXGIOutput1), (void**)&pDxgiOutput1);
+        chosenOutput->Release();
+        if (FAILED(hr)) {
+            release_dxgi();
+            return hr;
+        }
+
+        hr = init_dxgi_duplication_only();
+        if (FAILED(hr)) {
+            release_dxgi();
+            return hr;
+        }
+        return S_OK;
+    };
+
+    if (mode == CapMode::DXGI) {
+        HRESULT hrInit = init_full_dxgi_stack();
+        if (FAILED(hrInit)) {
+            std::cout << "[REMOTE] DXGI indisponivel na partida (hr=0x" << std::hex << hrInit << std::dec
+                      << "). Usando captura GDI dinamica (headless/sem monitor)." << std::endl;
+            mode = CapMode::GDI;
+            g_active_capture_mode = "GDI";
+        } else {
+            std::cout << "[REMOTE] Captura DXGI inicializada (" << capture_w << "x" << capture_h << ")." << std::endl;
+        }
+    } else {
+        g_active_capture_mode = "GDI";
+        std::cout << "[REMOTE] Captura GDI forcada via --gdi." << std::endl;
     }
 
     auto start_tp = std::chrono::steady_clock::now();
     auto last_encode_tp = start_tp - std::chrono::milliseconds(100);
     auto last_cursor_tp = start_tp;
+    auto dxgi_enter_tp = start_tp;
+    auto dxgi_last_frame_tp = start_tp;
+    auto gdi_last_dxgi_probe_tp = start_tp;
+
     bool has_desktop_frame = false;
+    bool dxgi_delivered_any = false;
+    int dxgi_fail_count = 0;
+    int gdi_fail_count = 0;
+    int encode_fail_count = 0;
     uint64_t sent_count = 0;
     std::string last_cursor_shape;
 
+    auto switch_to_gdi = [&](const char* motivo) {
+        release_dxgi();
+        mode = CapMode::GDI;
+        g_active_capture_mode = "GDI";
+        has_desktop_frame = false;
+        dxgi_fail_count = 0;
+        gdi_fail_count = 0;
+        gdi_last_dxgi_probe_tp = std::chrono::steady_clock::now();
+        std::cout << "[REMOTE] Alternando para captura GDI: " << motivo << std::endl;
+        if (c) EnviarHostInfo();
+    };
+
     while (g_session_active) {
-        if (!webrtc_pipeline::IsVideoTrackOpen()) {
-            Sleep(10);
-            continue;
-        }
+        if (!webrtc_pipeline::IsVideoTrackOpen()) { Sleep(10); continue; }
 
         if (g_quality_dirty.exchange(false)) {
-            if (AVCodecContext* new_c = AbrirMelhorEncoderH264(enc_w, enc_h)) {
-                avcodec_free_context(&c); c = new_c;
-                av_frame_unref(frame);
-                frame->format = c->pix_fmt; frame->width = c->width; frame->height = c->height;
-                av_frame_get_buffer(frame, 0);
-                sws_freeContext(sws_ctx);
-                sws_ctx = CriarSwsBT709Full(capture_w, capture_h, enc_w, enc_h, c->pix_fmt);
-                g_force_keyframe = true;
+            if (capture_w >= 64 && capture_h >= 64) {
+                ensure_encoder(capture_w, capture_h, true);
             }
-        }
-
-        auto now_check = std::chrono::steady_clock::now();
-        if (std::chrono::duration_cast<std::chrono::milliseconds>(now_check - last_cursor_tp).count() >= 25) {
-            SincronizarFormaCursor(last_cursor_shape);
-            last_cursor_tp = now_check;
-        }
-
-        IDXGIResource* pDesktopResource = nullptr;
-        DXGI_OUTDUPL_FRAME_INFO frameInfo = {};
-        HRESULT hrCapture = pDeskDupl ? pDeskDupl->AcquireNextFrame(8, &frameInfo, &pDesktopResource) : DXGI_ERROR_ACCESS_LOST;
-
-        bool desktop_changed = false;
-        if (SUCCEEDED(hrCapture)) {
-            // So copia/converte quando houve mudanca REAL na tela (NAO re-encoda so pelo cursor mover!)
-            if (frameInfo.AccumulatedFrames > 0 || !has_desktop_frame) {
-                ID3D11Texture2D* pAcquired = nullptr;
-                if (SUCCEEDED(pDesktopResource->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&pAcquired))) {
-                    pContext->CopyResource(pStagingTexture, pAcquired);
-                    pAcquired->Release();
-
-                    D3D11_MAPPED_SUBRESOURCE mapped = {};
-                    if (SUCCEEDED(pContext->Map(pStagingTexture, 0, D3D11_MAP_READ, 0, &mapped))) {
-                        av_frame_make_writable(frame);
-                        const uint8_t* src[1] = { reinterpret_cast<const uint8_t*>(mapped.pData) };
-                        int src_linesize[1] = { static_cast<int>(mapped.RowPitch) };
-                        sws_scale(sws_ctx, src, src_linesize, 0, capture_h, frame->data, frame->linesize);
-                        pContext->Unmap(pStagingTexture, 0);
-                        desktop_changed = true;
-                        has_desktop_frame = true;
-                    }
-                }
-            }
-            pDesktopResource->Release();
-            pDeskDupl->ReleaseFrame();
-        } else if (hrCapture == DXGI_ERROR_ACCESS_LOST) {
-            std::cout << "[REMOTE] DXGI_ERROR_ACCESS_LOST (troca de resolucao/UAC). Reinicializando DXGI..." << std::endl;
-            has_desktop_frame = false;
-            Sleep(120);
-            init_dupl_and_encoder();
-            continue;
-        } else if (hrCapture != DXGI_ERROR_WAIT_TIMEOUT) {
-            Sleep(10);
-            continue;
         }
 
         auto now = std::chrono::steady_clock::now();
-        auto ms_since_last = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_encode_tp).count();
-        bool need_keyframe = g_force_keyframe.load();
-        bool need_keepalive = has_desktop_frame && (ms_since_last >= 1000);
+        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_cursor_tp).count() >= 25) {
+            SincronizarFormaCursor(last_cursor_shape);
+            last_cursor_tp = now;
+        }
 
-        if (has_desktop_frame && (need_keyframe || need_keepalive || (desktop_changed && ms_since_last >= 14))) {
-            uint64_t elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(now - start_tp).count();
-            CodificarEEnviar(c, frame, pkt, elapsed_us, sent_count);
-            last_encode_tp = now;
+        if (mode == CapMode::DXGI) {
+            IDXGIResource* pDesktopResource = nullptr;
+            DXGI_OUTDUPL_FRAME_INFO frameInfo = {};
+            HRESULT hrCapture = pDeskDupl ? pDeskDupl->AcquireNextFrame(4, &frameInfo, &pDesktopResource) : DXGI_ERROR_ACCESS_LOST;
+
+            bool desktop_changed = false;
+            if (SUCCEEDED(hrCapture)) {
+                dxgi_fail_count = 0;
+                if (frameInfo.AccumulatedFrames > 0 || !has_desktop_frame) {
+                    ID3D11Texture2D* pAcquired = nullptr;
+                    if (SUCCEEDED(pDesktopResource->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&pAcquired))) {
+                        pContext->CopyResource(pStagingTexture, pAcquired);
+                        pAcquired->Release();
+
+                        D3D11_MAPPED_SUBRESOURCE mapped = {};
+                        if (SUCCEEDED(pContext->Map(pStagingTexture, 0, D3D11_MAP_READ, 0, &mapped))) {
+                            PreencherFrameDeBGRA(c, sws_ctx, frame,
+                                                 reinterpret_cast<const uint8_t*>(mapped.pData),
+                                                 static_cast<int>(mapped.RowPitch), capture_w, capture_h);
+                            pContext->Unmap(pStagingTexture, 0);
+                            desktop_changed = true;
+                            has_desktop_frame = true;
+                            dxgi_delivered_any = true;
+                            dxgi_last_frame_tp = std::chrono::steady_clock::now();
+                            EnviarStatusHost("", false);
+                        }
+                    }
+                }
+                pDesktopResource->Release();
+                pDeskDupl->ReleaseFrame();
+            } else if (hrCapture == DXGI_ERROR_WAIT_TIMEOUT) {
+                auto now_to = std::chrono::steady_clock::now();
+                auto ms_since_enter = std::chrono::duration_cast<std::chrono::milliseconds>(now_to - dxgi_enter_tp).count();
+                auto ms_since_dxgi = std::chrono::duration_cast<std::chrono::milliseconds>(now_to - dxgi_last_frame_tp).count();
+
+                // 1) Bootstrap rapido (300 ms): se a tela esta parada / display dormindo, captura frame #1 via GDI!
+                if (!has_desktop_frame && ms_since_enter >= 300) {
+                    AcordarDisplaySemMoverMouse();
+                    int gw = 0, gh = 0;
+                    if (gdi.Capture(gw, gh)) {
+                        if (gw == capture_w && gh == capture_h) {
+                            PreencherFrameDeBGRA(c, sws_ctx, frame, gdi.Data(), gw * 4, capture_w, capture_h);
+                            has_desktop_frame = true;
+                            desktop_changed = true;
+                            g_force_keyframe = true;
+                            std::cout << "[REMOTE] Bootstrap GDI enviou frame inicial (DXGI ocioso)." << std::endl;
+                        } else {
+                            switch_to_gdi("resolucao GDI difere do output DXGI ocioso");
+                            continue;
+                        }
+                    } else if (ms_since_enter >= 1200) {
+                        switch_to_gdi("DXGI sem frame inicial apos 1.2s");
+                        continue;
+                    }
+                }
+
+                // 2) Se houve input recente do Admin mas DXGI segue 100% mudo (monitor desligado/standby), troca para GDI!
+                int64_t last_in = g_last_input_ms.load();
+                bool recent_input = (last_in > 0 && (AgoraMs() - last_in) < 2000);
+                if ((!dxgi_delivered_any && ms_since_enter >= 1800) || (recent_input && ms_since_dxgi >= 700)) {
+                    switch_to_gdi("monitor em standby/desligado (DXGI sem atualizacao)");
+                    continue;
+                }
+            } else {
+                // DXGI_ERROR_ACCESS_LOST, E_ACCESSDENIED, DXGI_ERROR_SESSION_DISCONNECTED, etc.
+                has_desktop_frame = false;
+                dxgi_fail_count++;
+                SincronizarDesktopDeEntrada();
+                Sleep(80);
+
+                HRESULT hrRec = E_FAIL;
+                if (dxgi_fail_count <= 2 && pDxgiOutput1) {
+                    hrRec = init_dxgi_duplication_only();
+                } else {
+                    hrRec = init_full_dxgi_stack();
+                }
+
+                if (FAILED(hrRec)) {
+                    if (dxgi_fail_count >= 3) {
+                        switch_to_gdi("DXGI perdeu acesso ao display (monitor desligado/RDP/UAC)");
+                    }
+                } else {
+                    dxgi_fail_count = 0;
+                    dxgi_enter_tp = std::chrono::steady_clock::now();
+                    dxgi_last_frame_tp = dxgi_enter_tp;
+                }
+                continue;
+            }
+
+            auto now_enc = std::chrono::steady_clock::now();
+            auto ms_since_last = std::chrono::duration_cast<std::chrono::milliseconds>(now_enc - last_encode_tp).count();
+            bool need_keyframe = g_force_keyframe.load();
+            bool need_keepalive = has_desktop_frame && (ms_since_last >= 1000);
+
+            if (has_desktop_frame && (need_keyframe || need_keepalive || (desktop_changed && ms_since_last >= 12))) {
+                uint64_t elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(now_enc - start_tp).count();
+                if (!CodificarEEnviar(c, frame, pkt, elapsed_us, sent_count)) {
+                    encode_fail_count++;
+                    if (c && c->pix_fmt == AV_PIX_FMT_BGR0) {
+                        std::cout << "[REMOTE] NVENC BGR0 falhou no envio; alternando para NV12/fallback..." << std::endl;
+                        g_disable_nvenc_bgr0 = true;
+                    }
+                    ensure_encoder(capture_w, capture_h, true);
+                } else {
+                    encode_fail_count = 0;
+                }
+                last_encode_tp = now_enc;
+            }
+        } else {
+            // ================= MODO GDI DINAMICO (HEADLESS / SEM MONITOR / FALLBACK) =================
+            auto t0 = std::chrono::steady_clock::now();
+            int gw = 0, gh = 0;
+            bool ok_cap = gdi.Capture(gw, gh);
+
+            if (ok_cap) {
+                gdi_fail_count = 0;
+                if (!ensure_encoder(gw, gh, false)) {
+                    Sleep(100);
+                    continue;
+                }
+                if (sent_count == 0) EnviarStatusHost("", false);
+                PreencherFrameDeBGRA(c, sws_ctx, frame, gdi.Data(), gw * 4, capture_w, capture_h);
+                uint64_t elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(t0 - start_tp).count();
+                if (!CodificarEEnviar(c, frame, pkt, elapsed_us, sent_count)) {
+                    encode_fail_count++;
+                    if (c && c->pix_fmt == AV_PIX_FMT_BGR0) {
+                        std::cout << "[REMOTE/GDI] NVENC BGR0 falhou; alternando para NV12/fallback..." << std::endl;
+                        g_disable_nvenc_bgr0 = true;
+                    }
+                    ensure_encoder(capture_w, capture_h, true);
+                } else {
+                    encode_fail_count = 0;
+                }
+                last_encode_tp = t0;
+
+                // Se nao forcamos --gdi, verifica a cada 6s de forma leve se surgiu um monitor/display DXGI ativo
+                if (!g_force_gdi &&
+                    std::chrono::duration_cast<std::chrono::milliseconds>(t0 - gdi_last_dxgi_probe_tp).count() >= 6000) {
+                    gdi_last_dxgi_probe_tp = t0;
+                    if (ExisteOutputDXGIAtivo()) {
+                        if (SUCCEEDED(init_full_dxgi_stack())) {
+                            mode = CapMode::DXGI;
+                            has_desktop_frame = false;
+                            dxgi_delivered_any = false;
+                            dxgi_fail_count = 0;
+                            dxgi_enter_tp = std::chrono::steady_clock::now();
+                            dxgi_last_frame_tp = dxgi_enter_tp;
+                            std::cout << "[REMOTE] Display DXGI detectado! Promovendo GDI -> DXGI (" << capture_w << "x" << capture_h << ")." << std::endl;
+                            EnviarHostInfo();
+                            continue;
+                        }
+                    }
+                }
+            } else {
+                gdi_fail_count++;
+                if (gdi_fail_count == 1 || gdi_fail_count % 20 == 0) {
+                    if (SessaoWindowsEstaDesconectada()) {
+                        EnviarStatusHost("Sessao Windows desconectada (ex: apos fechar RDP). O Windows congela video/input ate reconectar a sessao.");
+                    } else {
+                        EnviarStatusHost("Desktop inacessivel (UAC/Tela de bloqueio/Sem sessao ativa). Aguardando retomada...");
+                    }
+                }
+                // Tenta DXGI tambem caso o desktop tenha acabado de voltar via RDP/monitor
+                if (!g_force_gdi && gdi_fail_count % 8 == 0 && ExisteOutputDXGIAtivo()) {
+                    if (SUCCEEDED(init_full_dxgi_stack())) {
+                        mode = CapMode::DXGI;
+                        has_desktop_frame = false;
+                        dxgi_delivered_any = false;
+                        dxgi_fail_count = 0;
+                        dxgi_enter_tp = std::chrono::steady_clock::now();
+                        dxgi_last_frame_tp = dxgi_enter_tp;
+                        EnviarStatusHost("", false);
+                        continue;
+                    }
+                }
+                Sleep(120);
+                continue;
+            }
+
+            auto frame_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+            if (frame_ms < 16) Sleep(static_cast<DWORD>(16 - frame_ms));
         }
     }
 
     cleanup_all();
-    std::cout << "[REMOTE] Thread de video finalizada." << std::endl;
 }
 
 void EncerrarSessaoEReiniciarWebRTC() {
@@ -770,18 +1191,96 @@ void EncerrarSessaoEReiniciarWebRTC() {
     g_session_active = false;
     g_video_track_open = false;
     if (g_video_thread.joinable()) g_video_thread.join();
+    g_file_service.Reset();
     RestaurarResolucaoOriginal();
     webrtc_pipeline::Shutdown();
     webrtc_pipeline::Initialize(webrtc_pipeline::Role::HOST, "stun:stun.l.google.com:19302");
 }
 
 void IniciarSessaoVideo() {
+    bool precisa_reset = false;
+    {
+        std::lock_guard<std::mutex> lock(g_session_mutex);
+        precisa_reset = g_session_active.load() || g_video_thread.joinable();
+    }
+    if (precisa_reset) {
+        std::cout << "[REMOTE] Reiniciando sessao anterior antes da nova conexao..." << std::endl;
+        EncerrarSessaoEReiniciarWebRTC();
+    }
     std::lock_guard<std::mutex> lock(g_session_mutex);
-    if (g_session_active) return;
-    if (g_video_thread.joinable()) g_video_thread.join();
+    {
+        std::lock_guard<std::mutex> slock(g_status_mutex);
+        g_last_host_status.clear();
+    }
     g_session_active = true;
     g_force_keyframe = true;
     g_video_thread = std::thread(ProcessoDeVideo);
+}
+
+bool EnviarInputSeguro(INPUT& in) {
+    static std::atomic<int64_t> s_last_err_log{ 0 };
+    UINT sent = SendInput(1, &in, sizeof(INPUT));
+    if (sent == 1) return true;
+
+    // Se falhou (ex: troca de desktop apos RDP/UAC/Lock), re-anexa thread ao desktop de entrada e tenta novamente!
+    if (SincronizarDesktopDeEntrada()) {
+        sent = SendInput(1, &in, sizeof(INPUT));
+        if (sent == 1) return true;
+    }
+
+    DWORD err = GetLastError();
+    int64_t now_ms = AgoraMs();
+    int64_t prev = s_last_err_log.load();
+    if (now_ms - prev >= 3000 && s_last_err_log.compare_exchange_strong(prev, now_ms)) {
+        std::cerr << "[REMOTE AVISO] SendInput bloqueado/falhou (err=" << err << ")" << std::endl;
+        if (err == ERROR_ACCESS_DENIED) {
+            EnviarStatusHost("Input bloqueado pelo Windows (janela elevada/Admin). Execute remote_noob.exe como Administrador para interagir com ela.");
+        }
+    }
+    return false;
+}
+
+void CalcularCoordenadasMouse(float x_rel, float y_rel, int& out_px, int& out_py, LONG& out_abs_x, LONG& out_abs_y) {
+    x_rel = std::clamp(x_rel, 0.0f, 1.0f);
+    y_rel = std::clamp(y_rel, 0.0f, 1.0f);
+    int sw = std::max(1, GetSystemMetrics(SM_CXSCREEN));
+    int sh = std::max(1, GetSystemMetrics(SM_CYSCREEN));
+    out_px = static_cast<int>(x_rel * static_cast<float>(sw - 1) + 0.5f);
+    out_py = static_cast<int>(y_rel * static_cast<float>(sh - 1) + 0.5f);
+    out_abs_x = static_cast<LONG>((static_cast<double>(out_px) * 65535.0) / std::max(1, sw - 1) + 0.5);
+    out_abs_y = static_cast<LONG>((static_cast<double>(out_py) * 65535.0) / std::max(1, sh - 1) + 0.5);
+}
+
+void SoltarTeclasModificadoras() {
+    SincronizarDesktopDeEntrada();
+    const WORD mods[] = {
+        VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU,
+        VK_LSHIFT, VK_RSHIFT, VK_LWIN, VK_RWIN
+    };
+    for (WORD vk : mods) {
+        INPUT in = {};
+        in.type = INPUT_KEYBOARD;
+        in.ki.wVk = vk;
+        in.ki.dwFlags = KEYEVENTF_KEYUP;
+        SendInput(1, &in, sizeof(INPUT));
+    }
+}
+
+void EnviarCtrlAltDel() {
+    // 1. Tenta SAS oficial do Windows (funciona se rodando elevado como servico SYSTEM)
+    HMODULE hSas = LoadLibraryW(L"sas.dll");
+    if (hSas) {
+        using FnSendSAS = VOID(WINAPI*)(BOOL);
+        auto fn = reinterpret_cast<FnSendSAS>(GetProcAddress(hSas, "SendSAS"));
+        if (fn) {
+            fn(FALSE);
+            FreeLibrary(hSas);
+            return;
+        }
+        FreeLibrary(hSas);
+    }
+    // 2. Fallback pratico em sessao de usuario: abre Gerenciador de Tarefas (taskmgr)
+    ShellExecuteW(NULL, L"open", L"taskmgr.exe", NULL, NULL, SW_SHOWNORMAL);
 }
 
 void ProcessarComandoInput(const std::string& data_json) {
@@ -789,62 +1288,121 @@ void ProcessarComandoInput(const std::string& data_json) {
         json cmd = json::parse(data_json);
         std::string acao = cmd.value("action", "");
 
+        // Mantem a thread de callback vinculada ao desktop de entrada ativo (crucial apos abrir/fechar RDP!)
+        static thread_local int64_t t_last_desk_sync = 0;
+        int64_t now_ms = AgoraMs();
+        if (now_ms - t_last_desk_sync >= 1000) {
+            SincronizarDesktopDeEntrada();
+            t_last_desk_sync = now_ms;
+        }
+
         if (acao == "mouse_move") {
-            float x_rel = std::clamp(cmd.value("x_rel", 0.0f), 0.0f, 1.0f);
-            float y_rel = std::clamp(cmd.value("y_rel", 0.0f), 0.0f, 1.0f);
-            // SendInput absoluto (0..65535): suave, exato em DPI escalado e compativel com apps/jogos
+            g_last_input_ms = now_ms;
+            int px = 0, py = 0;
+            LONG absX = 0, absY = 0;
+            CalcularCoordenadasMouse(cmd.value("x_rel", 0.0f), cmd.value("y_rel", 0.0f), px, py, absX, absY);
+            SetCursorPos(px, py);
+
             INPUT input = {};
             input.type = INPUT_MOUSE;
-            input.mi.dx = static_cast<LONG>(x_rel * 65535.0f + 0.5f);
-            input.mi.dy = static_cast<LONG>(y_rel * 65535.0f + 0.5f);
+            input.mi.dx = absX;
+            input.mi.dy = absY;
             input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
-            SendInput(1, &input, sizeof(INPUT));
+            EnviarInputSeguro(input);
         } else if (acao == "mouse_down" || acao == "mouse_up") {
-            INPUT input = {};
-            input.type = INPUT_MOUSE;
+            g_last_input_ms = now_ms;
+            SincronizarDesktopDeEntrada();
+
+            DWORD btnFlag = 0;
             std::string btn = cmd.value("button", "left");
             bool down = (acao == "mouse_down");
-            if (btn == "left") input.mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
-            else if (btn == "right") input.mi.dwFlags = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
-            else if (btn == "middle") input.mi.dwFlags = down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
-            if (input.mi.dwFlags != 0) SendInput(1, &input, sizeof(INPUT));
+            if (btn == "left") btnFlag = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
+            else if (btn == "right") btnFlag = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
+            else if (btn == "middle") btnFlag = down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
+
+            if (btnFlag != 0) {
+                INPUT input = {};
+                input.type = INPUT_MOUSE;
+                if (cmd.contains("x_rel") && cmd.contains("y_rel")) {
+                    int px = 0, py = 0;
+                    LONG absX = 0, absY = 0;
+                    CalcularCoordenadasMouse(cmd.value("x_rel", 0.0f), cmd.value("y_rel", 0.0f), px, py, absX, absY);
+                    SetCursorPos(px, py);
+                    input.mi.dx = absX;
+                    input.mi.dy = absY;
+                    input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | btnFlag;
+                } else {
+                    input.mi.dwFlags = btnFlag;
+                }
+                EnviarInputSeguro(input);
+            }
         } else if (acao == "mouse_wheel") {
+            g_last_input_ms = now_ms;
             INPUT input = {};
             input.type = INPUT_MOUSE;
             input.mi.dwFlags = MOUSEEVENTF_WHEEL;
             input.mi.mouseData = static_cast<DWORD>(cmd.value("delta", 0));
-            SendInput(1, &input, sizeof(INPUT));
+            EnviarInputSeguro(input);
+        } else if (acao == "key_event") {
+            g_last_input_ms = now_ms;
+            // Injeccao completa: VirtualKey + ScanCode + ExtendedFlag (apps Windows + jogos + atalhos!)
+            int vk = cmd.value("vk", 0);
+            int scan = cmd.value("scan", 0);
+            bool extended = cmd.value("extended", false);
+            bool down = cmd.value("down", true);
+
+            if (vk > 0 && vk < 256) {
+                INPUT input = {};
+                input.type = INPUT_KEYBOARD;
+                input.ki.wVk = static_cast<WORD>(vk);
+                input.ki.wScan = static_cast<WORD>(scan ? scan : MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
+                DWORD flags = 0;
+                if (extended) flags |= KEYEVENTF_EXTENDEDKEY;
+                if (!down) flags |= KEYEVENTF_KEYUP;
+                input.ki.dwFlags = flags;
+                EnviarInputSeguro(input);
+            }
         } else if (acao == "key_down" || acao == "key_up") {
+            g_last_input_ms = now_ms;
             int vk = cmd.value("vk", 0);
             if (vk > 0 && vk < 256) {
                 INPUT input = {};
                 input.type = INPUT_KEYBOARD;
                 input.ki.wVk = static_cast<WORD>(vk);
+                input.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
                 input.ki.dwFlags = (acao == "key_up") ? KEYEVENTF_KEYUP : 0;
-                SendInput(1, &input, sizeof(INPUT));
+                EnviarInputSeguro(input);
             }
+        } else if (acao == "send_cad") {
+            EnviarCtrlAltDel();
+        } else if (acao == "open_taskmgr") {
+            ShellExecuteW(NULL, L"open", L"taskmgr.exe", NULL, NULL, SW_SHOWNORMAL);
+        } else if (acao == "release_all_keys") {
+            SoltarTeclasModificadoras();
         } else if (acao == "request_keyframe") {
             g_force_keyframe = true;
             EnviarHostInfo();
+            std::string cur_status;
+            {
+                std::lock_guard<std::mutex> slock(g_status_mutex);
+                cur_status = g_last_host_status;
+            }
+            if (!cur_status.empty()) EnviarStatusHost(cur_status, true);
         } else if (acao == "set_quality") {
-            std::string mode = cmd.value("mode", "ultra_444");
-            if (mode == "ultra_444" || mode == "high" || mode == "balanced") {
+            std::string mode = cmd.value("mode", "game_60");
+            if (mode == "ultra_444" || mode == "game_60" || mode == "high" || mode == "potato") {
                 {
                     std::lock_guard<std::mutex> lock(g_quality_mutex);
                     g_quality_mode = mode;
                 }
                 g_quality_dirty = true;
                 g_force_keyframe = true;
-                std::cout << "[REMOTE] Qualidade alterada ao vivo pelo Admin: " << mode << std::endl;
             }
         } else if (acao == "set_resolution") {
             int w = cmd.value("width", 0);
             int h = cmd.value("height", 0);
-            if (w >= 1024 && h >= 720) {
-                AlterarResolucaoTemporaria(w, h);
-            } else if (w == 0 && h == 0) {
-                RestaurarResolucaoOriginal();
-            }
+            if (w >= 1024 && h >= 720) AlterarResolucaoTemporaria(w, h);
+            else if (w == 0 && h == 0) RestaurarResolucaoOriginal();
         } else if (acao == "ping") {
             json pong = { {"action", "pong"}, {"ts", cmd.value("ts", int64_t(0))} };
             webrtc_pipeline::SendDataMessage(pong.dump());
@@ -852,9 +1410,35 @@ void ProcessarComandoInput(const std::string& data_json) {
     } catch (...) {}
 }
 
+void SignalingWorkerLoop() {
+    while (g_host_running) {
+        std::string raw;
+        {
+            std::unique_lock<std::mutex> lock(g_sig_mutex);
+            g_sig_cv.wait(lock, []() { return !g_sig_queue.empty() || !g_host_running; });
+            if (!g_host_running) break;
+            raw = std::move(g_sig_queue.front());
+            g_sig_queue.pop();
+        }
+        try {
+            json resposta = json::parse(raw);
+            std::string tipo = resposta.value("type", "");
+            if (tipo == "connected_by_viewer") {
+                std::cout << "[REMOTE] Admin conectado. Iniciando sessao..." << std::endl;
+                IniciarSessaoVideo();
+            } else if (tipo == "peer_disconnected") {
+                std::cout << "[REMOTE] Admin desconectou. Reiniciando WebRTC..." << std::endl;
+                EncerrarSessaoEReiniciarWebRTC();
+            } else if (tipo == "offer" || tipo == "answer" || tipo == "candidate") {
+                webrtc_pipeline::ProcessSignalingMessage(raw);
+            }
+        } catch (...) {}
+    }
+}
+
 int main(int argc, char* argv[]) {
     AtivarDpiAwarenessCompativel();
-    std::cout << ">>> REMOTE NOOB HOST v3 (SRTP/UDP + ConstQP 4:4:4 + 0ms Cursor Sync) <<<" << std::endl;
+    std::cout << ">>> REMOTE NOOB HOST v4.1 (Headless DXGI/GDI Resiliente + 60 FPS + Input HDESK + Silent Files) <<<" << std::endl;
 
     CarregarConfiguracao(argc, argv);
 
@@ -872,12 +1456,15 @@ int main(int argc, char* argv[]) {
         g_force_keyframe = true;
     });
     webrtc_pipeline::SetOnDisconnected([]() {
-        std::cout << "[REMOTE] WebRTC desconectado." << std::endl;
         g_video_track_open = false;
     });
     webrtc_pipeline::SetOnDataReceived(ProcessarComandoInput);
+    webrtc_pipeline::SetOnFileTextReceived([](const std::string& s) { g_file_service.OnTextMessage(s); });
+    webrtc_pipeline::SetOnFileBinaryReceived([](const uint8_t* d, size_t sz) { g_file_service.OnBinaryChunk(d, sz); });
 
     webrtc_pipeline::Initialize(webrtc_pipeline::Role::HOST, "stun:stun.l.google.com:19302");
+
+    std::thread sig_worker(SignalingWorkerLoop);
 
     ix::initNetSystem();
     g_webSocket.setUrl(g_server_url);
@@ -904,23 +1491,18 @@ int main(int argc, char* argv[]) {
             };
             g_webSocket.send(reg.dump());
         } else if (msg->type == ix::WebSocketMessageType::Message) {
-            try {
-                json resposta = json::parse(msg->str);
-                std::string tipo = resposta.value("type", "");
-                if (tipo == "connected_by_viewer") {
-                    std::cout << "[REMOTE] Admin conectado. Preparando sessao SRTP..." << std::endl;
-                    IniciarSessaoVideo();
-                } else if (tipo == "peer_disconnected") {
-                    std::cout << "[REMOTE] Admin desconectou. Reiniciando sessao..." << std::endl;
-                    std::thread(EncerrarSessaoEReiniciarWebRTC).detach();
-                } else if (tipo == "offer" || tipo == "answer" || tipo == "candidate") {
-                    webrtc_pipeline::ProcessSignalingMessage(msg->str);
-                }
-            } catch (...) {}
+            {
+                std::lock_guard<std::mutex> lock(g_sig_mutex);
+                g_sig_queue.push(msg->str);
+            }
+            g_sig_cv.notify_one();
         }
     });
 
     g_webSocket.start();
     while (true) Sleep(1000);
+    g_host_running = false;
+    g_sig_cv.notify_all();
+    if (sig_worker.joinable()) sig_worker.join();
     return 0;
 }

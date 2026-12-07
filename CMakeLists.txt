@@ -131,8 +131,12 @@ add_custom_command(TARGET remote_noob POST_BUILD
     $<TARGET_FILE_DIR:remote_noob>
 )
 
-# --- EXECUTAVEL: ADMIN (Painel Profissional ImGui + D3D11) ---
-add_executable(remote_noob_admin src/admin/ui_main.cpp src/core/network/webrtc_pipeline.cpp)
+# --- EXECUTAVEL: ADMIN (Painel Profissional ImGui + D3D11 + Servidor WebSocket Embutido) ---
+add_executable(remote_noob_admin
+    src/admin/ui_main.cpp
+    src/core/network/webrtc_pipeline.cpp
+    src/core/network/signaling_server.cpp
+)
 target_link_libraries(remote_noob_admin PRIVATE
     imgui_d3d11
     nlohmann_json::nlohmann_json

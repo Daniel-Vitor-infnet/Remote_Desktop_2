@@ -16,12 +16,16 @@ namespace webrtc_pipeline {
 
     // Control / input DataChannel callbacks
     void SetOnDataReceived(std::function<void(const std::string& json_data)> callback);
+    void SetOnFileTextReceived(std::function<void(const std::string& json_data)> callback);
+    void SetOnFileBinaryReceived(std::function<void(const uint8_t* data, size_t size)> callback);
     void SetOnSignalingMessage(std::function<void(const std::string& json_msg)> callback);
     void SetOnConnected(std::function<void()> callback);
     void SetOnDisconnected(std::function<void()> callback);
 
     bool IsVideoTrackOpen();
     bool IsDataChannelOpen();
+    bool IsFileChannelOpen();
+    size_t GetFileBufferedAmount();
 
     // Envia um frame H.264 Annex-B com timestamp real em microssegundos (convertido para 90 kHz RTP)
     bool SendVideoFrame(const uint8_t* annexb_data, size_t size, uint64_t timestamp_us);
@@ -29,6 +33,9 @@ namespace webrtc_pipeline {
     void RequestKeyframe();
     // Envia comando JSON no input_channel
     void SendDataMessage(const std::string& json_data);
+    // Envia comandos e chunks binarios no file_channel dedicado (com QoS independente do video)
+    bool SendFileText(const std::string& json_data);
+    bool SendFileBinary(const uint8_t* data, size_t size);
 
     void StartConnection();
     void ProcessSignalingMessage(const std::string& message);
